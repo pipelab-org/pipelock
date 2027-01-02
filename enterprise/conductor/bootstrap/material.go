@@ -9,6 +9,7 @@ package bootstrap
 import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -25,12 +26,16 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/mldsa"
+
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/auditbatcher"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	"github.com/luckyPipewrench/pipelock/internal/securefile"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
 )
@@ -41,9 +46,8 @@ const (
 	remoteKillKeyID       = "conductor-remote-kill-1"
 	remoteKillSecondKeyID = "conductor-remote-kill-2"
 	rollbackKeyID         = "conductor-rollback-1"
+	rollbackSecondKeyID   = "conductor-rollback-2"
 
-	certPEMType   = "CERTIFICATE"
-	ecKeyPEMType  = "EC PRIVATE KEY"
 	tokenRandSize = 32
 
 	ed25519SigPrefix     = "ed25519:"
@@ -77,7 +81,7 @@ func generateMaterial(layout Layout, opts Options, identity controlplane.Followe
 	}
 
 	// 1. Local CA.
-	caCert, caKey, _, err := certgen.GenerateCA("Pipelock Dev Fleet "+identity.FleetID, opts.Validity)
+	caCert, caKey, _, err := certgen.GenerateCAWithKeyType("Pipelock Dev Fleet "+identity.FleetID, opts.Validity, opts.TLSKeyType)
 	if err != nil {
 		return nil, fmt.Errorf("generate CA: %w", err)
 	}
@@ -87,6 +91,7 @@ func generateMaterial(layout Layout, opts Options, identity controlplane.Followe
 
 	// 2. Conductor TLS server cert (server-auth, loopback SANs).
 	serverCert, err := certgen.GenerateLeafCert(caCert, caKey, certgen.LeafOptions{
+		KeyType:     opts.TLSKeyType,
 		CommonName:  opts.ConductorID,
 		DNSNames:    []string{"localhost"},
 		IPAddresses: listenIPs(opts.ListenHost),
@@ -106,6 +111,7 @@ func generateMaterial(layout Layout, opts Options, identity controlplane.Followe
 		return nil, err
 	}
 	clientCert, err := certgen.GenerateLeafCert(caCert, caKey, certgen.LeafOptions{
+		KeyType:     opts.TLSKeyType,
 		CommonName:  identity.InstanceID,
 		URIs:        []*url.URL{spiffeURI},
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
@@ -130,6 +136,14 @@ func generateMaterial(layout Layout, opts Options, identity controlplane.Followe
 	if err := writePublicKey(layout.FollowerAuditPubPath, auditPub); err != nil {
 		return nil, err
 	}
+	if _, err := generateBootstrapPartner(layout.FollowerAuditMLDSAKeyPath, signing.PurposeAuditBatchSigning, opts.Force); err != nil {
+		return nil, err
+	}
+	auditPartner, err := pqsig.LoadKeyFile(layout.FollowerAuditMLDSAKeyPath, string(signing.PurposeAuditBatchSigning))
+	if err != nil {
+		return nil, err
+	}
+
 	queueKeyring, err := auditbatcher.NewKeyring()
 	if err != nil {
 		return nil, fmt.Errorf("generate follower audit queue keyring: %w", err)
@@ -139,7 +153,7 @@ func generateMaterial(layout Layout, opts Options, identity controlplane.Followe
 	}
 
 	// 5. Conductor control keys + roster-root, then a signed trust roster.
-	rootFingerprint, err := generateTrust(layout, opts)
+	rootFingerprint, pins, err := generateTrust(layout, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -158,37 +172,42 @@ func generateMaterial(layout Layout, opts Options, identity controlplane.Followe
 
 	// 8. Follower config — written then validated through config.Load so the
 	//    emitted YAML is provably loadable before we hand it to the operator.
-	if err := generateFollowerConfig(layout, opts, identity, rootFingerprint); err != nil {
+	if err := generateFollowerConfig(layout, opts, identity, rootFingerprint, pins[rosterRootKeyID]); err != nil {
 		return nil, err
 	}
 
 	return &materialSet{
-		caCert:          caCert,
-		caKey:           caKey,
-		serverCert:      *serverCert,
-		clientCert:      *clientCert,
-		auditKey:        auditKey,
-		rootFingerprint: rootFingerprint,
-		licensePubHex:   licensePubHex,
-		publisherToken:  tokens.publisher,
-		auditorToken:    tokens.auditor,
-		adminToken:      tokens.admin,
+		caCert:           caCert,
+		serverCert:       *serverCert,
+		clientCert:       *clientCert,
+		auditKey:         auditKey,
+		auditPartner:     auditPartner,
+		rootMLDSAPin:     pins[rosterRootKeyID],
+		controlMLDSAPins: pins,
+		rootFingerprint:  rootFingerprint,
+		licensePubHex:    licensePubHex,
+		publisherToken:   tokens.publisher,
+		auditorToken:     tokens.auditor,
+		adminToken:       tokens.admin,
 	}, nil
 }
 
 // loadMaterial reloads a previously-generated material set for the idempotent
 // reuse path. It reads exactly the files generateMaterial wrote so a re-run can
 // re-prove the round-trip without minting new keys (no double-issue).
-func loadMaterial(layout Layout) (*materialSet, error) {
-	caCert, caKey, err := certgen.LoadCA(layout.CACertPath, layout.CAKeyPath)
+func loadMaterial(layout Layout, m manifest) (*materialSet, error) {
+	ca, err := loadBootstrapTLSPair(layout.CACertPath, layout.CAKeyPath, m.TLSKeyType)
 	if err != nil {
 		return nil, fmt.Errorf("load CA: %w", err)
 	}
-	serverCert, err := tlsfile.LoadX509KeyPair(layout.ConductorServerCertPath, layout.ConductorServerKeyPath)
+	if !ca.Leaf.IsCA || ca.Leaf.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, errors.New("bootstrap CA must be a certificate-signing CA")
+	}
+	serverCert, err := loadBootstrapTLSPair(layout.ConductorServerCertPath, layout.ConductorServerKeyPath, m.TLSKeyType)
 	if err != nil {
 		return nil, fmt.Errorf("load conductor server cert: %w", err)
 	}
-	clientCert, err := tlsfile.LoadX509KeyPair(layout.FollowerClientCertPath, layout.FollowerClientKeyPath)
+	clientCert, err := loadBootstrapTLSPair(layout.FollowerClientCertPath, layout.FollowerClientKeyPath, m.TLSKeyType)
 	if err != nil {
 		return nil, fmt.Errorf("load follower client cert: %w", err)
 	}
@@ -207,6 +226,29 @@ func loadMaterial(layout Layout) (*materialSet, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compute roster root fingerprint: %w", err)
 	}
+	roster, err := signing.LoadRosterWithMLDSA(layout.TrustRosterPath, rootFingerprint, m.RootMLDSAPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("load bootstrap roster: %w", err)
+	}
+	pins := make(map[string]string, len(roster.Body.Keys))
+	for _, key := range roster.Body.Keys {
+		pins[key.KeyID] = key.MLDSAPublicKeyHex
+	}
+	var auditPartner *pqsig.PrivateKey
+	if m.RootMLDSAPublicKey != "" {
+		expectedAuditPartner, err := pqsig.ParsePublicKey(m.AuditMLDSAPublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("parse bootstrap manifest audit ML-DSA pin: %w", err)
+		}
+		auditPartner, err = pqsig.LoadKeyFile(layout.FollowerAuditMLDSAKeyPath, string(signing.PurposeAuditBatchSigning))
+		if err != nil {
+			return nil, fmt.Errorf("load bootstrap audit ML-DSA partner: %w", err)
+		}
+		if !auditPartner.PublicKey().Equal(expectedAuditPartner) {
+			return nil, fmt.Errorf("bootstrap audit ML-DSA partner does not match the manifest pin")
+		}
+	}
+
 	licensePub, err := signing.LoadPublicKeyFile(layout.LicensePubPath)
 	if err != nil {
 		return nil, fmt.Errorf("load license public key: %w", err)
@@ -224,139 +266,135 @@ func loadMaterial(layout Layout) (*materialSet, error) {
 		return nil, err
 	}
 	return &materialSet{
-		caCert:          caCert,
-		caKey:           caKey,
-		serverCert:      serverCert,
-		clientCert:      clientCert,
-		auditKey:        auditKey,
-		rootFingerprint: rootFingerprint,
-		licensePubHex:   hex.EncodeToString(licensePub),
-		publisherToken:  publisher,
-		auditorToken:    auditor,
-		adminToken:      admin,
+		caCert:           ca.Leaf,
+		serverCert:       serverCert,
+		clientCert:       clientCert,
+		auditKey:         auditKey,
+		auditPartner:     auditPartner,
+		rootMLDSAPin:     m.RootMLDSAPublicKey,
+		controlMLDSAPins: pins,
+		rootFingerprint:  rootFingerprint,
+		licensePubHex:    hex.EncodeToString(licensePub),
+		publisherToken:   publisher,
+		auditorToken:     auditor,
+		adminToken:       admin,
 	}, nil
 }
 
-// generateTrust mints the roster-root and the Conductor control keys, then
-// composes and signs the trust roster the follower pins. Returns the pinned
-// root fingerprint.
-func generateTrust(layout Layout, opts Options) (string, error) {
-	rootPub, rootKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", fmt.Errorf("generate roster root key: %w", err)
+// generateTrust mints the roster root and each control key pair, then signs
+// the trust roster that the follower pins.
+func generateTrust(layout Layout, opts Options) (string, map[string]string, error) {
+	body := contract.KeyRoster{
+		SchemaVersion:  1,
+		RosterSignedBy: rosterRootKeyID,
+		DataClassRoot:  string(contract.DataClassInternal),
 	}
-	rkPub, rkKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", fmt.Errorf("generate remote-kill key: %w", err)
-	}
-	rkSecondPub, rkSecondKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", fmt.Errorf("generate second remote-kill key: %w", err)
-	}
-	psPub, psKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", fmt.Errorf("generate policy bundle signing key: %w", err)
-	}
-	rbPub, rbKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", fmt.Errorf("generate rollback key: %w", err)
-	}
+	pins := make(map[string]string)
+	var rootPub ed25519.PublicKey
+	var rootKey ed25519.PrivateKey
+	defer func() { zeroPrivateKey(rootKey) }()
 	createdAt := opts.Now().UTC().Format(time.RFC3339)
-	for _, kp := range []struct {
-		priv    ed25519.PrivateKey
-		pub     ed25519.PublicKey
+	for _, spec := range []struct {
 		id      string
 		purpose signing.KeyPurpose
 		keyPath string
 		pubPath string
 	}{
-		{rootKey, rootPub, rosterRootKeyID, signing.PurposeRosterRoot, layout.RosterRootKeyPath, layout.RosterRootPubPath},
-		{psKey, psPub, policySigningKeyID, signing.PurposePolicyBundleSigning, layout.PolicySigningKeyPath, ""},
-		{rkKey, rkPub, remoteKillKeyID, signing.PurposeRemoteKillSigning, layout.RemoteKillKeyPath, layout.RemoteKillPubPath},
-		{rkSecondKey, rkSecondPub, remoteKillSecondKeyID, signing.PurposeRemoteKillSigning, layout.RemoteKillSecondKeyPath, layout.RemoteKillSecondPubPath},
-		{rbKey, rbPub, rollbackKeyID, signing.PurposePolicyBundleRollback, layout.RollbackKeyPath, layout.RollbackPubPath},
+		{rosterRootKeyID, signing.PurposeRosterRoot, layout.RosterRootKeyPath, layout.RosterRootPubPath},
+		{policySigningKeyID, signing.PurposePolicyBundleSigning, layout.PolicySigningKeyPath, ""},
+		{remoteKillKeyID, signing.PurposeRemoteKillSigning, layout.RemoteKillKeyPath, layout.RemoteKillPubPath},
+		{remoteKillSecondKeyID, signing.PurposeRemoteKillSigning, layout.RemoteKillSecondKeyPath, layout.RemoteKillSecondPubPath},
+		{rollbackKeyID, signing.PurposePolicyBundleRollback, layout.RollbackKeyPath, layout.RollbackPubPath},
+		{rollbackSecondKeyID, signing.PurposePolicyBundleRollback, layout.RollbackSecondKeyPath, layout.RollbackSecondPubPath},
 	} {
-		if err := writeDeploymentKeyFile(kp.keyPath, kp.purpose, kp.id, kp.pub, kp.priv, createdAt); err != nil {
-			return "", err
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return "", nil, fmt.Errorf("generate bootstrap key %q: %w", spec.id, err)
 		}
-		if kp.pubPath != "" {
-			if err := writePublicKey(kp.pubPath, kp.pub); err != nil {
-				return "", err
+		writeErr := writeDeploymentKeyFile(spec.keyPath, spec.purpose, spec.id, pub, priv, createdAt)
+		status, principal := contract.KeyStatusActive, "conductor"
+		if spec.purpose == signing.PurposeRosterRoot {
+			rootPub, rootKey = pub, priv
+			status, principal = contract.KeyStatusRoot, "root"
+		} else {
+			zeroPrivateKey(priv)
+		}
+		if writeErr != nil {
+			return "", nil, writeErr
+		}
+		if spec.pubPath != "" {
+			if err := writePublicKey(spec.pubPath, pub); err != nil {
+				return "", nil, err
 			}
 		}
+		partner, err := generateBootstrapPartner(partnerPath(spec.keyPath), spec.purpose, opts.Force)
+		if err != nil {
+			return "", nil, err
+		}
+		pins[spec.id] = partner
+		body.Keys = append(body.Keys, contract.KeyInfo{
+			KeyID: spec.id, KeyPurpose: string(spec.purpose), PublicKeyHex: hex.EncodeToString(pub),
+			MLDSAPublicKeyHex: partner, ValidFrom: createdAt, Status: status, Principal: principal,
+		})
 	}
 
-	body := contract.KeyRoster{
-		SchemaVersion:  1,
-		RosterSignedBy: rosterRootKeyID,
-		DataClassRoot:  string(contract.DataClassInternal),
-		Keys: []contract.KeyInfo{
-			{
-				KeyID:        rosterRootKeyID,
-				KeyPurpose:   string(signing.PurposeRosterRoot),
-				PublicKeyHex: hex.EncodeToString(rootPub),
-				ValidFrom:    createdAt,
-				Status:       contract.KeyStatusRoot,
-				Principal:    "root",
-			},
-			{
-				KeyID:        policySigningKeyID,
-				KeyPurpose:   string(signing.PurposePolicyBundleSigning),
-				PublicKeyHex: hex.EncodeToString(psPub),
-				ValidFrom:    createdAt,
-				Status:       contract.KeyStatusActive,
-				Principal:    "conductor",
-			},
-			{
-				KeyID:        remoteKillKeyID,
-				KeyPurpose:   string(signing.PurposeRemoteKillSigning),
-				PublicKeyHex: hex.EncodeToString(rkPub),
-				ValidFrom:    createdAt,
-				Status:       contract.KeyStatusActive,
-				Principal:    "conductor",
-			},
-			{
-				KeyID:        remoteKillSecondKeyID,
-				KeyPurpose:   string(signing.PurposeRemoteKillSigning),
-				PublicKeyHex: hex.EncodeToString(rkSecondPub),
-				ValidFrom:    createdAt,
-				Status:       contract.KeyStatusActive,
-				Principal:    "conductor",
-			},
-			{
-				KeyID:        rollbackKeyID,
-				KeyPurpose:   string(signing.PurposePolicyBundleRollback),
-				PublicKeyHex: hex.EncodeToString(rbPub),
-				ValidFrom:    createdAt,
-				Status:       contract.KeyStatusActive,
-				Principal:    "conductor",
-			},
-		},
-	}
 	if err := body.Validate(); err != nil {
-		return "", fmt.Errorf("roster body validation: %w", err)
+		return "", nil, fmt.Errorf("roster body validation: %w", err)
 	}
 	preimage, err := body.SignablePreimage()
 	if err != nil {
-		return "", fmt.Errorf("roster signable preimage: %w", err)
+		return "", nil, fmt.Errorf("roster signable preimage: %w", err)
 	}
 	envelope := contract.RosterEnvelope{
 		Body:      body,
 		Signature: ed25519SigPrefix + hex.EncodeToString(ed25519.Sign(rootKey, preimage)),
 	}
+	rootPartner, err := pqsig.LoadKeyFile(partnerPath(layout.RosterRootKeyPath), string(signing.PurposeRosterRoot))
+	if err != nil {
+		return "", nil, err
+	}
+	envelope.MLDSASignature, err = signing.DomainKeyRoster.Sign(rootPartner, preimage)
+	if err != nil {
+		return "", nil, err
+	}
+
 	data, err := json.MarshalIndent(envelope, "", "  ")
 	if err != nil {
-		return "", fmt.Errorf("marshal roster: %w", err)
+		return "", nil, fmt.Errorf("marshal roster: %w", err)
 	}
 	data = append(data, '\n')
 	if err := writeFile(layout.TrustRosterPath, data); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	fp, err := signing.Fingerprint(rootPub)
 	if err != nil {
-		return "", fmt.Errorf("compute roster root fingerprint: %w", err)
+		return "", nil, fmt.Errorf("compute roster root fingerprint: %w", err)
 	}
-	return fp, nil
+	return fp, pins, nil
+}
+
+func partnerPath(classicalKeyPath string) string {
+	return strings.TrimSuffix(classicalKeyPath, ".key") + ".mldsa.json"
+}
+
+func generateBootstrapPartner(path string, purpose signing.KeyPurpose, replace bool) (string, error) {
+	if !replace {
+		return pqsig.GenerateKeyFile(path, string(purpose))
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".partner-")
+	if err != nil {
+		return "", fmt.Errorf("stage replacement bootstrap partner: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	staged := filepath.Join(dir, filepath.Base(path))
+	pin, err := pqsig.GenerateKeyFile(staged, string(purpose))
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(staged, path); err != nil {
+		return "", fmt.Errorf("install replacement bootstrap partner: %w", err)
+	}
+	return pin, nil
 }
 
 // generateLicense mints a dev license keypair and a fleet-flagged token for the
@@ -441,8 +479,8 @@ func generateOperatorTokens(layout Layout) (operatorTokens, error) {
 // generateFollowerConfig writes the follower YAML and proves it loadable by
 // running it through config.Load. A config that does not validate is a
 // fail-closed bootstrap error, not a file the operator discovers is broken.
-func generateFollowerConfig(layout Layout, opts Options, identity controlplane.FollowerIdentity, rootFingerprint string) error {
-	yamlBody := followerConfigYAML(layout, opts, identity, rootFingerprint)
+func generateFollowerConfig(layout Layout, opts Options, identity controlplane.FollowerIdentity, rootFingerprint, mldsaRootPin string) error {
+	yamlBody := followerConfigYAML(layout, opts, identity, rootFingerprint, mldsaRootPin)
 	if err := writeFile(layout.FollowerConfigPath, []byte(yamlBody)); err != nil {
 		return err
 	}
@@ -454,23 +492,76 @@ func generateFollowerConfig(layout Layout, opts Options, identity controlplane.F
 
 // --- low-level material I/O ---------------------------------------------
 
-func writeCertKeyPEM(certPath, keyPath string, cert *tls.Certificate) error {
-	if len(cert.Certificate) == 0 {
-		return errors.New("certificate has no DER bytes")
+func loadBootstrapTLSPair(certPath, keyPath string, want certgen.KeyType) (tls.Certificate, error) {
+	pair, err := tlsfile.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return tls.Certificate{}, err
 	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: certPEMType, Bytes: cert.Certificate[0]})
+	// Go 1.26 can leave Leaf unset with GODEBUG=x509keypairleaf=0.
+	if pair.Leaf == nil {
+		pair.Leaf, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+	}
+	if bootstrapTLSKeyType(pair.Leaf) != want {
+		return tls.Certificate{}, fmt.Errorf("certificate key type does not match bootstrap TLS key type %q", want)
+	}
+	return pair, nil
+}
+
+func bootstrapTLSKeyType(cert *x509.Certificate) certgen.KeyType {
+	switch key := cert.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		if key.Curve == elliptic.P256() {
+			return certgen.ECDSAP256
+		}
+	case *mldsa.PublicKey:
+		if key.Parameters() == mldsa.MLDSA87() {
+			return certgen.MLDSA87
+		}
+	}
+	return ""
+}
+
+// checkPartialTLSKeyType preserves --force recovery from incomplete writes
+// while preventing a change of algorithm if the existing CA can be read.
+func checkPartialTLSKeyType(layout Layout, want certgen.KeyType) error {
+	data, err := securefile.Read(layout.CACertPath, securefile.Options{MaxBytes: manifestMaxBytes, OwnedState: true})
+	if err != nil {
+		return nil
+	}
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil
+	}
+	got := bootstrapTLSKeyType(cert)
+	if got != "" && got != want {
+		return tlsKeyTypeMismatch(got, want)
+	}
+	if cert.PublicKey == nil {
+		return errors.New("existing bootstrap CA uses an unsupported TLS key type on this build; choose a new --dir")
+	}
+	return nil
+}
+
+func tlsKeyTypeMismatch(got, want certgen.KeyType) error {
+	return fmt.Errorf("existing bootstrap TLS key type %q differs from --tls-key-type %q; choose a new --dir", got, want)
+}
+
+func writeCertKeyPEM(certPath, keyPath string, cert *tls.Certificate) error {
+	certPEM, keyPEM, err := certgen.EncodeLeaf(cert)
+	if err != nil {
+		return err
+	}
+	defer clear(keyPEM)
 	if err := writeFile(certPath, certPEM); err != nil {
 		return err
 	}
-	ecKey, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
-	if !ok {
-		return fmt.Errorf("leaf private key is %T, want *ecdsa.PrivateKey", cert.PrivateKey)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(ecKey)
-	if err != nil {
-		return fmt.Errorf("marshal leaf key: %w", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: ecKeyPEMType, Bytes: keyDER})
 	return writeFile(keyPath, keyPEM)
 }
 

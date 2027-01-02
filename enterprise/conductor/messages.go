@@ -25,6 +25,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"gopkg.in/yaml.v3"
@@ -41,6 +42,10 @@ const (
 	MaxReasonBytes              = 4 * 1024
 	DefaultAuditMaxSkew         = 60 * time.Second
 	MaxAllowedAuditSkew         = 300 * time.Second
+
+	// MaxPolicyBundleJSONBytes covers the escaped YAML and room for one
+	// publisher and two stream-switch ML-DSA proofs in the JSON wrapper.
+	MaxPolicyBundleJSONBytes = 2*MaxConfigYAMLBytes + (32 << 10)
 
 	// AuditEncodedPayloadBudget is the base64 portion of the standalone
 	// sink's default request budget. MaxAuditPayloadBytes caps raw bytes.
@@ -221,11 +226,12 @@ var forbiddenPolicyBundleCompanionFields = map[string]struct{}{
 // unset NotAfter is treated as never-expires. RevokedAt set to a non-nil
 // timestamp causes verification to reject regardless of the other windows.
 type SignatureKey struct {
-	PublicKey  ed25519.PublicKey
-	KeyPurpose signing.KeyPurpose
-	NotBefore  time.Time
-	NotAfter   time.Time
-	RevokedAt  *time.Time
+	PublicKey      ed25519.PublicKey
+	MLDSAPublicKey *pqsig.PublicKey `json:"-"`
+	KeyPurpose     signing.KeyPurpose
+	NotBefore      time.Time
+	NotAfter       time.Time
+	RevokedAt      *time.Time
 }
 
 // SignatureKeyResolver maps a signer key ID to its roster entry. Today the
@@ -525,7 +531,7 @@ func (p SignatureProof) Validate(required signing.KeyPurpose) error {
 	if err := validateIdentifier("signature.signer_key_id", p.SignerKeyID); err != nil {
 		return err
 	}
-	if p.Algorithm != SignatureAlgorithmEd25519 {
+	if p.Algorithm != SignatureAlgorithmEd25519 && p.Algorithm != pqsig.Algorithm {
 		return fmt.Errorf("%w: algorithm=%q", ErrInvalidSignature, p.Algorithm)
 	}
 	if err := p.KeyPurpose.Validate(); err != nil {
@@ -534,8 +540,11 @@ func (p SignatureProof) Validate(required signing.KeyPurpose) error {
 	if p.KeyPurpose != required {
 		return fmt.Errorf("%w: required=%q got=%q", ErrWrongKeyPurpose, required, p.KeyPurpose)
 	}
-	if err := validateEd25519SignatureString(p.Signature); err != nil {
-		return err
+	if p.Algorithm == SignatureAlgorithmEd25519 {
+		return validateEd25519SignatureString(p.Signature)
+	}
+	if err := pqsig.ValidateLine(p.Signature); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSignature, err)
 	}
 	return nil
 }
@@ -963,7 +972,7 @@ func (b PolicyBundle) VerifySignaturesAt(now time.Time, resolve SignatureKeyReso
 	if err != nil {
 		return err
 	}
-	return verifySignatureThreshold(now, preimage, b.Signatures, signing.PurposePolicyBundleSigning, RequiredStandardSigners, resolve)
+	return verifySignatureThreshold(now, preimage, b.Signatures, DomainPolicyBundle, signing.PurposePolicyBundleSigning, RequiredStandardSigners, resolve)
 }
 
 func (b PolicyBundle) ValidateForFollower(orgID, fleetID, instanceID string, labels map[string]string) error {
@@ -1056,7 +1065,7 @@ func (m RemoteKillMessage) VerifySignaturesAt(now time.Time, resolve SignatureKe
 	if err != nil {
 		return err
 	}
-	return verifySignatureThreshold(now, preimage, m.Signatures, signing.PurposeRemoteKillSigning, RequiredCatastrophicSigners, resolve)
+	return verifySignatureThreshold(now, preimage, m.Signatures, DomainRemoteKill, signing.PurposeRemoteKillSigning, RequiredCatastrophicSigners, resolve)
 }
 
 func (m RemoteKillMessage) ValidateForFollower(orgID, fleetID, instanceID string, labels map[string]string) error {
@@ -1139,7 +1148,7 @@ func (r RollbackAuthorization) VerifySignaturesAt(now time.Time, resolve Signatu
 	if err != nil {
 		return err
 	}
-	return verifySignatureThreshold(now, preimage, r.Signatures, signing.PurposePolicyBundleRollback, RequiredCatastrophicSigners, resolve)
+	return verifySignatureThreshold(now, preimage, r.Signatures, DomainRollback, signing.PurposePolicyBundleRollback, RequiredCatastrophicSigners, resolve)
 }
 
 func (a StreamSwitchAuthorization) SignablePreimage() ([]byte, error) {
@@ -1234,7 +1243,7 @@ func (a StreamSwitchAuthorization) VerifySignaturesAt(now time.Time, resolve Sig
 	if err != nil {
 		return err
 	}
-	return verifySignatureThreshold(now, preimage, a.Signatures, signing.PurposePolicyBundleRollback, RequiredCatastrophicSigners, resolve)
+	return verifySignatureThreshold(now, preimage, a.Signatures, DomainStreamSwitch, signing.PurposePolicyBundleRollback, RequiredCatastrophicSigners, resolve)
 }
 
 func (a AuditBatchEnvelope) SignablePreimage() ([]byte, error) {
@@ -1331,7 +1340,7 @@ func (h AppliedStateHeartbeat) VerifySignaturesAt(now time.Time, resolve Signatu
 	if err != nil {
 		return err
 	}
-	return verifySignatureThreshold(now, preimage, h.Signatures, signing.PurposeAuditBatchSigning, RequiredStandardSigners, resolve)
+	return verifySignatureThreshold(now, preimage, h.Signatures, DomainAppliedState, signing.PurposeAuditBatchSigning, RequiredStandardSigners, resolve)
 }
 
 func (a AuditBatchEnvelope) CanonicalHash() (string, error) {
@@ -1481,7 +1490,7 @@ func (a AuditBatchEnvelope) VerifySignaturesAt(now time.Time, resolve SignatureK
 	if err != nil {
 		return err
 	}
-	return verifySignatureThreshold(now, preimage, a.Signatures, signing.PurposeAuditBatchSigning, RequiredStandardSigners, resolve)
+	return verifySignatureThreshold(now, preimage, a.Signatures, DomainAuditBatch, signing.PurposeAuditBatchSigning, RequiredStandardSigners, resolve)
 }
 
 func (a AuditBatchEnvelope) ForksWith(other AuditBatchEnvelope) bool {
@@ -1637,26 +1646,37 @@ func (r SchemaRange) Validate(name string) error {
 }
 
 func validateSignatureThreshold(signatures []SignatureProof, required signing.KeyPurpose, minSigners int) error {
-	if len(signatures) == 0 {
-		return fmt.Errorf("%w: signatures", ErrThresholdRequired)
-	}
-	seen := make(map[string]struct{}, len(signatures))
+	_, err := partnerProofs(signatures, required, minSigners)
+	return err
+}
+
+func partnerProofs(signatures []SignatureProof, required signing.KeyPurpose, minSigners int) (map[string]string, error) {
+	classical := make(map[string]struct{}, len(signatures))
+	partners := make(map[string]string)
 	for _, sig := range signatures {
 		if err := sig.Validate(required); err != nil {
-			return err
+			return nil, err
 		}
-		seen[sig.SignerKeyID] = struct{}{}
+		if sig.Algorithm == SignatureAlgorithmEd25519 {
+			classical[sig.SignerKeyID] = struct{}{}
+			continue
+		}
+		if _, duplicate := partners[sig.SignerKeyID]; duplicate {
+			return nil, fmt.Errorf("%w: duplicate ML-DSA proof for key_id=%q", ErrInvalidSignature, sig.SignerKeyID)
+		}
+		partners[sig.SignerKeyID] = sig.Signature
 	}
-	if len(seen) < minSigners {
-		return fmt.Errorf("%w: got %d distinct signer(s), want %d", ErrThresholdRequired, len(seen), minSigners)
+	if len(classical) < minSigners {
+		return nil, fmt.Errorf("%w: got %d distinct signer(s), want %d", ErrThresholdRequired, len(classical), minSigners)
 	}
-	return nil
+	return partners, nil
 }
 
 func verifySignatureThreshold(
 	now time.Time,
 	preimage []byte,
 	signatures []SignatureProof,
+	domain pqsig.Domain,
 	required signing.KeyPurpose,
 	minSigners int,
 	resolve SignatureKeyResolver,
@@ -1664,19 +1684,24 @@ func verifySignatureThreshold(
 	if resolve == nil {
 		return fmt.Errorf("%w: nil key resolver", ErrSignatureVerification)
 	}
-	if len(signatures) == 0 {
-		return fmt.Errorf("%w: signatures", ErrThresholdRequired)
+	partners, err := partnerProofs(signatures, required, minSigners)
+	if err != nil {
+		return err
 	}
 	now = now.UTC()
-	seenIDs := make(map[string]struct{}, len(signatures))
-	seenKeys := make(map[string]struct{}, len(signatures))
+	verified := make(map[string][]string, len(signatures))
+	resolved := make(map[string]SignatureKey)
 	for _, sig := range signatures {
-		if err := sig.Validate(required); err != nil {
-			return err
+		if sig.Algorithm != SignatureAlgorithmEd25519 {
+			continue
 		}
-		key, err := resolve(sig.SignerKeyID)
-		if err != nil {
-			return fmt.Errorf("%w: key_id=%q: %w", ErrSignatureVerification, sig.SignerKeyID, err)
+		key, known := resolved[sig.SignerKeyID]
+		if !known {
+			key, err = resolve(sig.SignerKeyID)
+			if err != nil {
+				return fmt.Errorf("%w: key_id=%q: %w", ErrSignatureVerification, sig.SignerKeyID, err)
+			}
+			resolved[sig.SignerKeyID] = key
 		}
 		if key.KeyPurpose != required {
 			return fmt.Errorf("%w: key_id=%q roster purpose=%q required=%q", ErrWrongKeyPurpose, sig.SignerKeyID, key.KeyPurpose, required)
@@ -1694,20 +1719,65 @@ func verifySignatureThreshold(
 		if !contract.VerifyEd25519PureEdDSA(key.PublicKey, preimage, sigBytes) {
 			return fmt.Errorf("%w: key_id=%q", ErrSignatureVerification, sig.SignerKeyID)
 		}
-		seenIDs[sig.SignerKeyID] = struct{}{}
-		// Track distinct PUBLIC KEYS, not just distinct IDs. A roster that
-		// (maliciously or by misconfiguration) maps two IDs to the same
-		// public key would otherwise satisfy the threshold with one
-		// underlying signer.
-		seenKeys[hex.EncodeToString(key.PublicKey)] = struct{}{}
+		classicalID := string(key.PublicKey)
+		partnerID := classicalID
+		if key.MLDSAPublicKey != nil {
+			proof := partners[sig.SignerKeyID]
+			if proof == "" {
+				return fmt.Errorf("%w: key_id=%q missing ML-DSA partner proof", ErrSignatureVerification, sig.SignerKeyID)
+			}
+			if _, err := domain.Verify([]*pqsig.PublicKey{key.MLDSAPublicKey}, preimage, []byte(proof), nil); err != nil {
+				return fmt.Errorf("%w: key_id=%q: %w", ErrSignatureVerification, sig.SignerKeyID, err)
+			}
+			partnerID = pqsig.KeyID(key.MLDSAPublicKey)
+		}
+		verified[classicalID] = append(verified[classicalID], partnerID)
 	}
-	if len(seenIDs) < minSigners {
-		return fmt.Errorf("%w: got %d distinct signer id(s), want %d", ErrThresholdRequired, len(seenIDs), minSigners)
-	}
-	if len(seenKeys) < minSigners {
-		return fmt.Errorf("%w: got %d distinct verified public key(s) across %d signer id(s), want %d", ErrThresholdRequired, len(seenKeys), len(seenIDs), minSigners)
+	if count := countDistinctSignatureKeys(verified, minSigners); count < minSigners {
+		return fmt.Errorf("%w: got %d distinct verified signing key pair(s), want %d", ErrThresholdRequired, count, minSigners)
 	}
 	return nil
+}
+
+// Match distinct Ed25519 keys to distinct partners. Reassigning a match when
+// possible makes the count independent of proof order and key aliases.
+func countDistinctSignatureKeys(verified map[string][]string, threshold int) int {
+	matched := make(map[string]string)
+	var match func(string, map[string]bool) bool
+	match = func(classical string, seen map[string]bool) bool {
+		for _, partner := range verified[classical] {
+			if seen[partner] {
+				continue
+			}
+			seen[partner] = true
+			if prior, used := matched[partner]; !used || match(prior, seen) {
+				matched[partner] = classical
+				return true
+			}
+		}
+		return false
+	}
+	for classical := range verified {
+		match(classical, make(map[string]bool))
+		if len(matched) == threshold {
+			break
+		}
+	}
+	return len(matched)
+}
+
+// Ed25519SignerIDs returns classical signer IDs in proof order, once per ID.
+// Partner proofs augment their corresponding signer and do not add identities.
+func Ed25519SignerIDs(signatures []SignatureProof) []string {
+	ids := make([]string, 0, len(signatures))
+	seen := make(map[string]bool)
+	for _, proof := range signatures {
+		if proof.Algorithm == SignatureAlgorithmEd25519 && !seen[proof.SignerKeyID] {
+			ids = append(ids, proof.SignerKeyID)
+			seen[proof.SignerKeyID] = true
+		}
+	}
+	return ids
 }
 
 // checkLifecycle rejects a roster key whose validity window has not begun, has

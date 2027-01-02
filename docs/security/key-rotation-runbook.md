@@ -114,6 +114,8 @@ If a key is suspected compromised, the dual-trust window collapses to zero. Issu
 
 Pre-revocation artifacts remain verifiable by parties who already trusted the compromised public key and retained a copy. Pipelock does not retroactively un-sign anything; that property is not possible with detached Ed25519 signatures. Communicate the compromise timeline and affected window to relying parties through the coordinated-disclosure channel documented in [coordinated-disclosure.md](coordinated-disclosure.md).
 
+For Conductor followers whose cached policy bundle or persisted remote-kill state was signed by an immediately revoked active signer, publish replacement state under the active replacement signer(s) on Conductor, then run `pipelock conductor follower reset-bundle-state --state-dir <conductor.bundle_cache_dir> --confirm` and/or `pipelock conductor follower reset-replay-state --state-dir <conductor.bundle_cache_dir> --confirm` (dry-run without `--confirm` first) and restart the follower. See [Conductor operator recovery commands](../cli/conductor-recovery.md).
+
 ## Rotating the root
 
 `roster-root` rotation changes the pinned root fingerprint that every Pipelock instance binds against in its live-lock configuration. The transition is signed by both the old and the new root and is verified with `pipelock signing transition verify`. Procedure: generate the new root, build a root transition document signed by both roots, distribute the transition document and the new roster, update `learn_lock.pinned_root_fingerprint` in the runtime configuration on every instance, then verify with `pipelock signing transition verify` and `pipelock signing roster verify --path NEWROSTER --root-fingerprint sha256:NEWROOTFINGERPRINT` (adding `--mldsa-root-public-key` for a dual roster).
@@ -128,7 +130,7 @@ pipelock signing transition sign --body transition.json --out transition-signed.
 
 Verify with `--old-mldsa-public-key` and `--new-mldsa-public-key` as well as the fingerprints, build the new roster with `--mldsa-root-key`, and verify it with `--mldsa-root-public-key`. Update `learn_lock.pinned_root_mldsa_public_key` in the same edit as `learn_lock.pinned_root_fingerprint`, then restart.
 
-Conductor does not accept ML-DSA rosters yet. Keep its trust roster separate and classical; do not point `conductor.trust_roster_path` at a dual roster.
+For Conductor followers using a dual roster, update `conductor.trust_roster_root_mldsa_public_key` in the same edit as `conductor.trust_roster_root_fingerprint` and restart. Once a follower starts with `conductor.trust_roster_root_mldsa_public_key` set, it persists an ML-DSA trust floor in `conductor.bundle_cache_dir` and refuses to drop back to a classical-only roster; see [Roll out ML-DSA-87 partners](../guides/conductor-production-runbook.md#roll-out-ml-dsa-87-partners).
 
 Root rotation is the highest-risk procedure in this runbook. Schedule it during a maintenance window, not on a calendar trigger. Test the transition document on a non-production instance before distributing.
 

@@ -101,7 +101,7 @@ included batches.`,
 	cmd.Flags().StringVar(&opts.conductorID, "conductor-id", opts.conductorID, "Conductor id to stamp into the report")
 	cmd.Flags().StringVar(&opts.conductorVersion, "conductor-version", "", "Conductor version to stamp into the report")
 	cmd.Flags().StringArrayVar(&opts.trustedAuditKeys, "trusted-audit-key", nil,
-		"trusted audit signing key (required for each included follower and signer, repeatable) 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE]'")
+		"trusted audit signing key (required for each included follower and signer, repeatable) 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE][,mldsa=HEX]'")
 	cmd.Flags().IntVar(&opts.limit, "limit", 0, "fail closed if the window holds more than this many audit batches (0 uses the default cap); never silently truncates the report's evidence set")
 	cmd.Flags().StringVar(&opts.licenseCRLFile, "license-crl-file", "", "signed license revocation list file; falls back to PIPELOCK_LICENSE_CRL_FILE")
 	return cmd

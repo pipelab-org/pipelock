@@ -21,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/bootstrap"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -47,7 +48,11 @@ func TestBootstrapPolicySigningKeyAppliesAndOffRosterRejects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bootstrap Run(SkipProof): %v", err)
 	}
-	roster, err := signing.LoadRoster(res.Layout.TrustRosterPath, res.RootFingerprint)
+	cfg, err := config.Load(res.Layout.FollowerConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster, err := signing.LoadRosterWithMLDSA(res.Layout.TrustRosterPath, res.RootFingerprint, cfg.Conductor.TrustRosterRootMLDSAPublicKey)
 	if err != nil {
 		t.Fatalf("LoadRoster: %v", err)
 	}
@@ -66,11 +71,55 @@ func TestBootstrapPolicySigningKeyAppliesAndOffRosterRejects(t *testing.T) {
 			return nil
 		},
 	}
-	if _, err := boundary.Apply(signedTestBundle(t, policyKey, "bundle-1", 1, ""), ApplyOptions{}); err != nil {
+	bundle := signedTestBundle(t, policyKey, "bundle-1", 1, "")
+	if _, err := boundary.Apply(bundle, ApplyOptions{}); !errors.Is(err, conductor.ErrSignatureVerification) {
+		t.Fatalf("Apply without pinned partner proof = %v", err)
+	}
+	partnerPath := filepath.Join(filepath.Dir(res.Layout.PolicySigningKeyPath), "policy-bundle-signing.mldsa.json")
+	partner, err := pqsig.LoadKeyFile(partnerPath, string(signing.PurposePolicyBundleSigning))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := bundle.SignablePreimage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.Signatures, err = conductor.SignProofs(conductor.DomainPolicyBundle, signing.PurposePolicyBundleSigning, policyKey.id, data, policyKey.priv, partner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := boundary.Apply(bundle, ApplyOptions{}); err != nil {
 		t.Fatalf("Apply(on-roster bootstrap policy signer): %v", err)
 	}
 	if reloaded == nil {
 		t.Fatal("on-roster apply did not reload config")
+	}
+
+	restarted, err := Open(Config{Dir: boundary.Cache.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := boundary
+	recovery.Cache = restarted
+	if _, err := recovery.RecoverActive(); err != nil {
+		t.Fatalf("RecoverActive after restart = %v", err)
+	}
+
+	// A legacy cache is readable, but a new pin must apply on the recovery path.
+	legacy := recovery
+	legacy.Cache = openTestCache(t)
+	legacy.Resolver = func(id string) (conductor.SignatureKey, error) {
+		key, err := resolver(id)
+		key.MLDSAPublicKey = nil
+		return key, err
+	}
+	bundle.Signatures = bundle.Signatures[:1]
+	if _, err := legacy.Apply(bundle, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply(legacy cache): %v", err)
+	}
+	legacy.Resolver = resolver
+	if _, err := legacy.RecoverActive(); !errors.Is(err, conductor.ErrSignatureVerification) {
+		t.Fatalf("RecoverActive without pinned partner proof = %v", err)
 	}
 
 	offRoster := newTestKey(t)
@@ -155,6 +204,11 @@ func resolverFromLoadedRoster(t *testing.T, roster *signing.LoadedRoster) conduc
 		if err != nil {
 			return conductor.SignatureKey{}, fmtSignatureVerification(err)
 		}
+		partner, err := pqsig.ParseOptionalPublicKey(key.MLDSAPublicKeyHex)
+		if err != nil {
+			return conductor.SignatureKey{}, err
+		}
+
 		notBefore, err := time.Parse(time.RFC3339, key.ValidFrom)
 		if err != nil {
 			return conductor.SignatureKey{}, fmtSignatureVerification(err)
@@ -167,10 +221,11 @@ func resolverFromLoadedRoster(t *testing.T, roster *signing.LoadedRoster) conduc
 			}
 		}
 		return conductor.SignatureKey{
-			PublicKey:  pub,
-			KeyPurpose: signing.KeyPurpose(key.KeyPurpose),
-			NotBefore:  notBefore,
-			NotAfter:   notAfter,
+			PublicKey:      pub,
+			MLDSAPublicKey: partner,
+			KeyPurpose:     signing.KeyPurpose(key.KeyPurpose),
+			NotBefore:      notBefore,
+			NotAfter:       notAfter,
 		}, nil
 	}
 }

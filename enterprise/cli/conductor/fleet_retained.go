@@ -24,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -38,17 +39,18 @@ var (
 // and a time when these exact copies were independently observed. Neither
 // the queue nor the signer's own clock can establish those facts.
 type historyApproval struct {
-	OrgID      string    `json:"org_id"`
-	FleetID    string    `json:"fleet_id"`
-	InstanceID string    `json:"instance_id"`
-	Session    string    `json:"session"`
-	SignerID   string    `json:"signer_id"`
-	PublicKey  string    `json:"public_key"`
-	Status     string    `json:"status"`
-	ValidFrom  time.Time `json:"valid_from"`
-	ValidUntil time.Time `json:"valid_until"`
-	ObservedAt time.Time `json:"observed_at"`
-	Records    []string  `json:"records"`
+	OrgID          string    `json:"org_id"`
+	FleetID        string    `json:"fleet_id"`
+	InstanceID     string    `json:"instance_id"`
+	Session        string    `json:"session"`
+	SignerID       string    `json:"signer_id"`
+	PublicKey      string    `json:"public_key"`
+	MLDSAPublicKey string    `json:"mldsa_public_key,omitempty"`
+	Status         string    `json:"status"`
+	ValidFrom      time.Time `json:"valid_from"`
+	ValidUntil     time.Time `json:"valid_until"`
+	ObservedAt     time.Time `json:"observed_at"`
+	Records        []string  `json:"records"`
 }
 
 type historySpan struct {
@@ -189,11 +191,27 @@ func readApprovedHistory(ctx context.Context, p fleetreceipt.Predicate, o fleetC
 func (a historyApproval) verify(ctx context.Context, b auditbatcher.Batch, key ed25519.PublicKey) (*historyBatch, error) {
 	e := b.Envelope
 	if e.OrgID != a.OrgID || e.FleetID != a.FleetID || e.InstanceID != a.InstanceID || e.Chain.FollowerRecorderPubHex != hex.EncodeToString(key) ||
-		len(e.Signatures) != 1 || e.Signatures[0].SignerKeyID != a.SignerID || e.EmittedAt.Before(a.ValidFrom) || e.EmittedAt.After(a.ObservedAt) {
+		e.EmittedAt.Before(a.ValidFrom) || e.EmittedAt.After(a.ObservedAt) {
 		return nil, errors.New("batch outside approved identity or interval")
 	}
-	err := e.VerifySignaturesAt(a.ObservedAt, func(string) (core.SignatureKey, error) {
-		return core.SignatureKey{PublicKey: key, KeyPurpose: signing.PurposeAuditBatchSigning, NotBefore: a.ValidFrom, NotAfter: a.ValidUntil}, nil
+	classical := 0
+	for _, proof := range e.Signatures {
+		if proof.SignerKeyID != a.SignerID {
+			return nil, errors.New("batch signature outside approved signer")
+		}
+		if proof.Algorithm == core.SignatureAlgorithmEd25519 {
+			classical++
+		}
+	}
+	if classical != 1 {
+		return nil, errors.New("batch requires one classical signature from the approved signer")
+	}
+	partner, err := pqsig.ParseOptionalPublicKey(a.MLDSAPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ML-DSA pin in history approval: %w", err)
+	}
+	err = e.VerifySignaturesAt(a.ObservedAt, func(string) (core.SignatureKey, error) {
+		return core.SignatureKey{PublicKey: key, MLDSAPublicKey: partner, KeyPurpose: signing.PurposeAuditBatchSigning, NotBefore: a.ValidFrom, NotAfter: a.ValidUntil}, nil
 	})
 	if err != nil {
 		return nil, errors.New("batch signer verification failed")

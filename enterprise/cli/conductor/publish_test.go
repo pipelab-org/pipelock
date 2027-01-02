@@ -174,7 +174,7 @@ func assertBootstrapKeySignsPreimage(
 	key loadedSigningKey,
 ) {
 	t.Helper()
-	proofs, err := signEmergencyPreimage(preimage, purpose, []loadedSigningKey{key})
+	proofs, err := signEmergencyPreimage(preimage, purpose, []loadedSigningKey{key}, conductorcore.DomainRollback)
 	if err != nil {
 		t.Fatalf("signEmergencyPreimage(%s): %v", purpose, err)
 	}

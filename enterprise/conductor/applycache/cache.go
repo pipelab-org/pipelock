@@ -44,7 +44,7 @@ const (
 	// policy-bundle apply state. A real running follower always writes them, so
 	// reset-bundle-state must accept their presence (not treat them as
 	// foreign/corrupt) and must leave them untouched — .pipelock-state holds the
-	// remote-kill replay floor, enrolled.json the follower's enrollment identity.
+	// remote-kill replay and roster trust floors. enrolled.json holds the follower's enrollment identity.
 	enrolledRecordName   = "enrolled.json"
 	pipelockStateDirName = ".pipelock-state"
 )
@@ -656,7 +656,7 @@ func readActiveRecord(path string) (activeRecord, error) {
 
 func readBundleRecord(path string) (diskBundleRecord, error) {
 	var record diskBundleRecord
-	if err := readJSONFile(path, conductor.MaxConfigYAMLBytes*2, &record); err != nil {
+	if err := readJSONFile(path, conductor.MaxPolicyBundleJSONBytes, &record); err != nil {
 		return diskBundleRecord{}, err
 	}
 	if record.Version != recordVersion {

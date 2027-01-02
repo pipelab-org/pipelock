@@ -30,17 +30,23 @@ func PeerCAPool(data []byte) (*x509.CertPool, error) {
 		if err != nil {
 			continue
 		}
-		if _, ok := cert.PublicKey.(*mldsa.PublicKey); ok {
-			pool.AddCertWithConstraint(cert, requireMLDSAPeerChain)
-		} else {
-			pool.AddCert(cert)
-		}
+		AddPeerCA(pool, cert)
 		added = true
 	}
 	if !added {
 		return nil, errors.New("no PEM certificates")
 	}
 	return pool, nil
+}
+
+// AddPeerCA adds a parsed trust anchor with the same policy as PeerCAPool.
+// Use it when the caller already validates the trust bundle or has a parsed CA.
+func AddPeerCA(pool *x509.CertPool, cert *x509.Certificate) {
+	if _, ok := cert.PublicKey.(*mldsa.PublicKey); ok {
+		pool.AddCertWithConstraint(cert, requireMLDSAPeerChain)
+	} else {
+		pool.AddCert(cert)
+	}
 }
 
 func requireMLDSAPeerChain(chain []*x509.Certificate) error {

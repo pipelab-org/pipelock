@@ -35,6 +35,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/tlsfile"
@@ -292,7 +293,24 @@ func (s *Server) recoverActiveConductorPolicy() (recoverErr error) {
 }
 
 func preserveConductorBundleLocalRuntimeState(oldCfg, newCfg *config.Config, bundleYAML string) error {
-	return config.PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, bundleYAML)
+	if err := config.PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, bundleYAML); err != nil {
+		return err
+	}
+	if oldCfg != nil && newCfg != nil {
+		// Signed policy bundles never carry follower-local Conductor transport
+		// or trust-pin settings; preserve the live Conductor block before
+		// reloadLocked so routine bundle applies do not look like an operator
+		// attempting to strip ML-DSA pins or signing paths.
+		newCfg.Conductor = oldCfg.Conductor
+		if oldCfg.Conductor.Labels != nil {
+			labels := make(map[string]string, len(oldCfg.Conductor.Labels))
+			for k, v := range oldCfg.Conductor.Labels {
+				labels[k] = v
+			}
+			newCfg.Conductor.Labels = labels
+		}
+	}
+	return nil
 }
 
 func (s *Server) reloadConductorPolicyBundle(newCfg *config.Config, bundleYAML string) error {
@@ -806,9 +824,12 @@ func buildConductorTrustResolver(cfg config.Conductor, now func() time.Time) (co
 	if now == nil {
 		now = time.Now
 	}
-	roster, err := signing.LoadRoster(cfg.TrustRosterPath, cfg.TrustRosterRootFingerprint)
+	roster, err := signing.LoadRosterWithMLDSA(cfg.TrustRosterPath, cfg.TrustRosterRootFingerprint, cfg.TrustRosterRootMLDSAPublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("loading conductor trust roster: %w", err)
+	}
+	if err := applycache.RememberRosterPartners(cfg.BundleCacheDir, cfg.TrustRosterRootMLDSAPublicKey != "", roster.Body); err != nil {
+		return nil, err
 	}
 	return func(signerKeyID string) (conductor.SignatureKey, error) {
 		key, err := roster.ResolveKey(signerKeyID, now().UTC())
@@ -819,6 +840,11 @@ func buildConductorTrustResolver(cfg config.Conductor, now func() time.Time) (co
 		if err != nil {
 			return conductor.SignatureKey{}, fmt.Errorf("%w: public_key_hex: %w", conductor.ErrSignatureVerification, err)
 		}
+		partner, err := pqsig.ParseOptionalPublicKey(key.MLDSAPublicKeyHex)
+		if err != nil {
+			return conductor.SignatureKey{}, fmt.Errorf("%w: mldsa_public_key_hex: %w", conductor.ErrSignatureVerification, err)
+		}
+
 		notBefore, err := time.Parse(time.RFC3339, key.ValidFrom)
 		if err != nil {
 			return conductor.SignatureKey{}, fmt.Errorf("%w: valid_from: %w", conductor.ErrSignatureVerification, err)
@@ -831,10 +857,11 @@ func buildConductorTrustResolver(cfg config.Conductor, now func() time.Time) (co
 			}
 		}
 		return conductor.SignatureKey{
-			PublicKey:  pub,
-			KeyPurpose: signing.KeyPurpose(key.KeyPurpose),
-			NotBefore:  notBefore,
-			NotAfter:   notAfter,
+			PublicKey:      pub,
+			MLDSAPublicKey: partner,
+			KeyPurpose:     signing.KeyPurpose(key.KeyPurpose),
+			NotBefore:      notBefore,
+			NotAfter:       notAfter,
 		}, nil
 	}, nil
 }
@@ -960,6 +987,10 @@ func (s *Server) initConductorProducer(cfg *config.Config, m *metrics.Metrics, r
 	if err != nil {
 		return err
 	}
+	partner, err := pqsig.LoadOptionalKeyFile(cfg.Conductor.AuditMLDSASigningKeyPath, string(signing.PurposeAuditBatchSigning))
+	if err != nil {
+		return fmt.Errorf("loading conductor audit ML-DSA signing key: %w", err)
+	}
 	// The flight-recorder signing key doubles as the audit-batch signer.
 	// Reuse is safe because the two signing schemes operate on disjoint
 	// byte sets: the recorder signs a bare 64-char hex chain hash, while
@@ -979,7 +1010,7 @@ func (s *Server) initConductorProducer(cfg *config.Config, m *metrics.Metrics, r
 		appliedProvider = reporter.appliedStateProvider()
 		var initialHeartbeat bool
 		emitApplied, initialHeartbeat = conductorNegotiateAppliedState(context.Background(), cfg.Conductor, stderr)
-		reporter.configureAppliedStateHeartbeat(initialHeartbeat, cfg.Conductor.AuditSigningKeyID, recPrivKey)
+		reporter.configureAppliedStateHeartbeat(initialHeartbeat, cfg.Conductor.AuditSigningKeyID, recPrivKey, partner)
 		// Keep the periodic callback alive even when the startup handshake fails.
 		// The callback repeats capability negotiation before emitting, so an old
 		// conductor still receives no v3 request while a temporarily unavailable
@@ -991,6 +1022,7 @@ func (s *Server) initConductorProducer(cfg *config.Config, m *metrics.Metrics, r
 			cfg.Conductor.AuditSigningKeyID,
 			recPrivKey,
 			conductorNegotiateAppliedState,
+			partner,
 		)
 	}
 	producer, err := auditbatcher.NewProducer(auditbatcher.ProducerConfig{
@@ -1002,6 +1034,7 @@ func (s *Server) initConductorProducer(cfg *config.Config, m *metrics.Metrics, r
 		AuditSignerKeyID:          cfg.Conductor.AuditSigningKeyID,
 		RecorderKeyID:             cfg.Conductor.RecorderKeyID,
 		AuditSigner:               recPrivKey,
+		AuditPartner:              partner,
 		RecorderPublicKey:         recPubKey,
 		EmitAppliedState:          emitApplied,
 		EmitAppliedStateHeartbeat: scheduleHeartbeat,
@@ -1063,6 +1096,7 @@ func conductorAppliedStateHeartbeatCallback(
 	signerKeyID string,
 	privateKey ed25519.PrivateKey,
 	negotiate conductorAppliedStateNegotiator,
+	partners ...*pqsig.PrivateKey,
 ) func(context.Context) error {
 	if reporter == nil || negotiate == nil {
 		return nil
@@ -1070,7 +1104,7 @@ func conductorAppliedStateHeartbeatCallback(
 	return func(ctx context.Context) error {
 		if reporter.heartbeatConfig.Load() == nil {
 			_, heartbeat := negotiate(ctx, cfg, nil)
-			reporter.configureAppliedStateHeartbeat(heartbeat, signerKeyID, privateKey)
+			reporter.configureAppliedStateHeartbeat(heartbeat, signerKeyID, privateKey, partners...)
 			if !heartbeat {
 				return nil
 			}

@@ -30,6 +30,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -259,11 +260,12 @@ func (r enrollmentTokenRecord) summary(now time.Time) EnrollmentTokenSummary {
 }
 
 type enrolledFollowerRecord struct {
-	Identity   FollowerIdentity       `json:"identity"`
-	AuditKeyID string                 `json:"audit_key_id"`
-	AuditKey   conductor.SignatureKey `json:"audit_key"`
-	EnrolledAt time.Time              `json:"enrolled_at"`
-	Active     bool                   `json:"active"`
+	Identity            FollowerIdentity       `json:"identity"`
+	AuditKeyID          string                 `json:"audit_key_id"`
+	AuditKey            conductor.SignatureKey `json:"audit_key"`
+	AuditMLDSAPublicKey string                 `json:"audit_mldsa_public_key,omitempty"`
+	EnrolledAt          time.Time              `json:"enrolled_at"`
+	Active              bool                   `json:"active"`
 }
 
 func OpenFileEnrollmentStore(path string) (*FileEnrollmentStore, error) {
@@ -382,12 +384,18 @@ func (s *FileEnrollmentStore) ConsumeEnrollmentToken(_ context.Context, req Cons
 		return EnrolledFollower{}, ErrEnrollmentActiveInstance
 	}
 	previousFollower, hadPreviousFollower := s.data.Followers[followerKey]
+	if previousFollower.AuditMLDSAPublicKey != "" && req.AuditKey.MLDSAPublicKey == nil {
+		return EnrolledFollower{}, fmt.Errorf("%w: re-enrollment cannot remove the follower's ML-DSA audit partner", ErrAuditKeyRequired)
+	}
 	enrolled := enrolledFollowerRecord{
 		Identity:   token.Identity,
 		AuditKeyID: req.AuditKeyID,
 		AuditKey:   req.AuditKey,
 		EnrolledAt: now,
 		Active:     true,
+	}
+	if req.AuditKey.MLDSAPublicKey != nil {
+		enrolled.AuditMLDSAPublicKey = pqsig.EncodePublicKey(req.AuditKey.MLDSAPublicKey)
 	}
 	token.ConsumedAt = &now
 	token.ConsumedByID = token.Identity.InstanceID
@@ -862,6 +870,15 @@ func loadEnrollmentState(path string, maxBytes int64) (enrollmentDiskState, erro
 	if err := contract.DecodeStrictJSON(data, &state); err != nil {
 		return enrollmentDiskState{}, fmt.Errorf("decode enrollment store: %w", err)
 	}
+	for id, follower := range state.Followers {
+		key, err := pqsig.ParseOptionalPublicKey(follower.AuditMLDSAPublicKey)
+		if err != nil {
+			return enrollmentDiskState{}, fmt.Errorf("load enrolled ML-DSA audit key %q: %w", follower.AuditKeyID, err)
+		}
+		follower.AuditKey.MLDSAPublicKey = key
+		state.Followers[id] = follower
+	}
+
 	return state, nil
 }
 
@@ -1150,12 +1167,18 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrAuditKeyRequired)
 		return
 	}
+	partner, err := pqsig.ParseOptionalPublicKey(req.AuditMLDSAPublicKey)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, ErrAuditKeyRequired)
+		return
+	}
 	enrolled, err := h.enrollments.ConsumeEnrollmentToken(r.Context(), ConsumeEnrollmentTokenRequest{
 		Token:      req.Token,
 		AuditKeyID: req.AuditKeyID,
 		AuditKey: conductor.SignatureKey{
-			PublicKey:  pub,
-			KeyPurpose: signing.PurposeAuditBatchSigning,
+			PublicKey:      pub,
+			MLDSAPublicKey: partner,
+			KeyPurpose:     signing.PurposeAuditBatchSigning,
 		},
 		Now: h.now(),
 	})

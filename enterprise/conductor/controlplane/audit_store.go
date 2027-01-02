@@ -279,7 +279,7 @@ func (s *SQLiteAuditStore) putResult(ctx context.Context, batch AcceptedAuditBat
 	if err != nil {
 		return AuditIngestResult{}, fmt.Errorf("marshal conductor audit envelope: %w", err)
 	}
-	keyIDsJSON, err := json.Marshal(signatureKeyIDs(batch.Envelope.Signatures))
+	keyIDsJSON, err := json.Marshal(conductor.Ed25519SignerIDs(batch.Envelope.Signatures))
 	if err != nil {
 		return AuditIngestResult{}, fmt.Errorf("marshal conductor audit signature key ids: %w", err)
 	}
@@ -795,18 +795,12 @@ func scanVerifiedAppliedState(row auditSummaryScanner) (VerifiedAppliedState, er
 }
 
 func firstSignerKeyID(signatures []conductor.SignatureProof) string {
-	if len(signatures) == 0 {
-		return ""
+	for _, proof := range signatures {
+		if proof.Algorithm == conductor.SignatureAlgorithmEd25519 {
+			return proof.SignerKeyID
+		}
 	}
-	return signatures[0].SignerKeyID
-}
-
-func signatureKeyIDs(signatures []conductor.SignatureProof) []string {
-	out := make([]string, 0, len(signatures))
-	for _, sig := range signatures {
-		out = append(out, sig.SignerKeyID)
-	}
-	return out
+	return ""
 }
 
 func normalizeAuditLimit(limit int) int {

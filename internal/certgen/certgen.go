@@ -270,14 +270,19 @@ func encodePair(certDER []byte, key any) ([]byte, []byte, error) {
 	return certPEM, pem.EncodeToMemory(&pem.Block{Type: keyType, Bytes: keyDER}), nil
 }
 
+// EncodeLeaf returns the PEM forms of a leaf certificate and its private key.
+func EncodeLeaf(cert *tls.Certificate) (certPEM, keyPEM []byte, err error) {
+	if cert == nil || len(cert.Certificate) != 1 {
+		return nil, nil, errors.New("save leaf requires exactly one certificate")
+	}
+	return encodePair(cert.Certificate[0], cert.PrivateKey)
+}
+
 // SaveLeaf writes a newly issued leaf certificate and private key. Existing
 // files are refused.
 func SaveLeaf(certPath, keyPath string, cert *tls.Certificate) error {
-	if cert == nil || len(cert.Certificate) != 1 {
-		return errors.New("save leaf requires exactly one certificate")
-	}
 	certPath, keyPath = filepath.Clean(certPath), filepath.Clean(keyPath)
-	certPEM, keyPEM, err := encodePair(cert.Certificate[0], cert.PrivateKey)
+	certPEM, keyPEM, err := EncodeLeaf(cert)
 	if err != nil {
 		return err
 	}

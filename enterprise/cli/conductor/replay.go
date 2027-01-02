@@ -29,7 +29,7 @@ import (
 
 const (
 	replayMaxStateSnapshotBytes  = conductorcore.MaxConfigYAMLBytes
-	replayMaxBundleArtifactBytes = conductorcore.MaxConfigYAMLBytes * 2
+	replayMaxBundleArtifactBytes = conductorcore.MaxPolicyBundleJSONBytes
 
 	replayActionPolicyBundle = "policy_bundle"
 	replayActionRemoteKill   = controlplane.ActionKindRemoteKill

@@ -713,6 +713,7 @@ func configuredSecrets(cfg *config.Config, configDir string) []configuredSecret 
 	addConfigured("learn_lock.roster_path", cfg.LearnLock.RosterPath)
 	addConfigured("mcp_binary_integrity.manifest_path", cfg.MCPBinaryIntegrity.ManifestPath)
 	addConfigured("mcp_binary_integrity.keystore", cfg.MCPBinaryIntegrity.Keystore)
+	addConfigured("conductor.audit_mldsa_signing_key_path", cfg.Conductor.AuditMLDSASigningKeyPath)
 	addConfigured("containment.posture_mldsa_key_file", cfg.Containment.PostureMLDSAKeyFile)
 	addConfigured("containment.workspace_mldsa_key_file", cfg.Containment.WorkspaceMLDSAKeyFile)
 	addConfigured("conductor.client_key_path", cfg.Conductor.ClientKeyPath)

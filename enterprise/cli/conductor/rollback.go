@@ -29,22 +29,23 @@ const rollbackDefaultTTL = time.Hour
 
 type rollbackOptions struct {
 	emergencyClientOptions
-	adminTokenFile  string
-	signingKeys     []string
-	orgID           string
-	fleetID         string
-	instanceIDs     []string
-	labels          map[string]string
-	authorizationID string
-	currentBundleID string
-	currentVersion  uint64
-	targetBundleID  string
-	targetVersion   uint64
-	counter         uint64
-	reason          string
-	ttl             time.Duration
-	dryRun          bool
-	licenseCRLFile  string
+	adminTokenFile   string
+	signingKeys      []string
+	mldsaSigningKeys []string
+	orgID            string
+	fleetID          string
+	instanceIDs      []string
+	labels           map[string]string
+	authorizationID  string
+	currentBundleID  string
+	currentVersion   uint64
+	targetBundleID   string
+	targetVersion    uint64
+	counter          uint64
+	reason           string
+	ttl              time.Duration
+	dryRun           bool
+	licenseCRLFile   string
 
 	now       func() time.Time
 	transport emergencyTransport
@@ -97,6 +98,7 @@ func bindRollbackFlagsWithOptions(cmd *cobra.Command, opts *rollbackOptions, fla
 	cmd.Flags().StringVar(&opts.adminTokenFile, "admin-token-file", "", "file containing the Conductor admin bearer token (required)")
 	cmd.Flags().StringArrayVar(&opts.signingKeys, "signing-key", nil,
 		"path to a policy-bundle-rollback keypair file from `pipelock signing key generate`; repeat to supply the M-of-N signers")
+	cmd.Flags().StringArrayVar(&opts.mldsaSigningKeys, "mldsa-signing-key", nil, "ML-DSA partner key file as KEY_ID=PATH; repeat for each signer")
 	cmd.Flags().StringVar(&opts.orgID, "org", "", "fleet org id the authorization targets (required)")
 	cmd.Flags().StringVar(&opts.fleetID, "fleet", "", "fleet id the authorization targets (required)")
 	cmd.Flags().StringVar(&opts.authorizationID, "authorization-id", "", "authorization id (defaults to rollback-<current>-to-<target>-<counter>)")
@@ -215,12 +217,12 @@ func buildSignedRollbackAuthorizationWithIntent(opts rollbackOptions, intent con
 		ExpiresAt:       now.Add(opts.ttl),
 	}
 
-	keys, err := loadSigningKeys(opts.signingKeys, conductorcore.RequiredCatastrophicSigners, signing.PurposePolicyBundleRollback)
+	keys, err := loadSigningKeys(opts.signingKeys, conductorcore.RequiredCatastrophicSigners, signing.PurposePolicyBundleRollback, opts.mldsaSigningKeys...)
 	if err != nil {
 		return conductorcore.RollbackAuthorization{}, err
 	}
 	defer zeroLoadedSigningKeys(keys)
-	auth.Signatures, err = signEmergencyPreimage(auth.SignablePreimage, signing.PurposePolicyBundleRollback, keys)
+	auth.Signatures, err = signEmergencyPreimage(auth.SignablePreimage, signing.PurposePolicyBundleRollback, keys, conductorcore.DomainRollback)
 	if err != nil {
 		return conductorcore.RollbackAuthorization{}, err
 	}

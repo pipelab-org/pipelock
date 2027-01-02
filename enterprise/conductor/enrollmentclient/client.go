@@ -40,9 +40,10 @@ type Client struct {
 }
 
 type Request struct {
-	Token          string `json:"token"`
-	AuditKeyID     string `json:"audit_key_id"`
-	AuditPublicKey string `json:"audit_public_key"`
+	Token               string `json:"token"`
+	AuditKeyID          string `json:"audit_key_id"`
+	AuditPublicKey      string `json:"audit_public_key"`
+	AuditMLDSAPublicKey string `json:"audit_mldsa_public_key,omitempty"`
 }
 
 type Response struct {

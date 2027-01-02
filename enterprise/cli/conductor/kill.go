@@ -29,18 +29,19 @@ const remoteKillDefaultTTL = time.Hour
 
 type killOptions struct {
 	emergencyClientOptions
-	adminTokenFile string
-	signingKeys    []string
-	orgID          string
-	fleetID        string
-	instanceIDs    []string
-	labels         map[string]string
-	messageID      string
-	counter        uint64
-	reason         string
-	ttl            time.Duration
-	dryRun         bool
-	licenseCRLFile string
+	adminTokenFile   string
+	signingKeys      []string
+	mldsaSigningKeys []string
+	orgID            string
+	fleetID          string
+	instanceIDs      []string
+	labels           map[string]string
+	messageID        string
+	counter          uint64
+	reason           string
+	ttl              time.Duration
+	dryRun           bool
+	licenseCRLFile   string
 
 	// now and transport are test seams. Production leaves them nil so the
 	// command uses the real clock and an mTLS client built from the flags.
@@ -116,6 +117,7 @@ func bindRemoteKillFlagsWithOptions(cmd *cobra.Command, opts *killOptions, flagO
 	cmd.Flags().StringVar(&opts.adminTokenFile, "admin-token-file", "", "file containing the Conductor admin bearer token (required)")
 	cmd.Flags().StringArrayVar(&opts.signingKeys, "signing-key", nil,
 		"path to a remote-kill-signing keypair file from `pipelock signing key generate`; repeat to supply the M-of-N signers")
+	cmd.Flags().StringArrayVar(&opts.mldsaSigningKeys, "mldsa-signing-key", nil, "ML-DSA partner key file as KEY_ID=PATH; repeat for each signer")
 	cmd.Flags().StringVar(&opts.orgID, "org", "", "fleet org id the message targets (required)")
 	cmd.Flags().StringVar(&opts.fleetID, "fleet", "", "fleet id the message targets (required)")
 	cmd.Flags().StringArrayVar(&opts.instanceIDs, "instance", nil, "target follower instance id; repeat for several, or pass '*' for the whole fleet (mutually exclusive with --label)")
@@ -260,12 +262,12 @@ func buildSignedRemoteKillMessageWithIntent(opts killOptions, state conductorcor
 		ExpiresAt:     now.Add(opts.ttl),
 	}
 
-	keys, err := loadSigningKeys(opts.signingKeys, conductorcore.RequiredCatastrophicSigners, signing.PurposeRemoteKillSigning)
+	keys, err := loadSigningKeys(opts.signingKeys, conductorcore.RequiredCatastrophicSigners, signing.PurposeRemoteKillSigning, opts.mldsaSigningKeys...)
 	if err != nil {
 		return conductorcore.RemoteKillMessage{}, err
 	}
 	defer zeroLoadedSigningKeys(keys)
-	msg.Signatures, err = signEmergencyPreimage(msg.SignablePreimage, signing.PurposeRemoteKillSigning, keys)
+	msg.Signatures, err = signEmergencyPreimage(msg.SignablePreimage, signing.PurposeRemoteKillSigning, keys, conductorcore.DomainRemoteKill)
 	if err != nil {
 		return conductorcore.RemoteKillMessage{}, err
 	}

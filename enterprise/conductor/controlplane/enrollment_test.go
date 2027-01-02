@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -767,4 +768,73 @@ func mustAuditPublicKey(t *testing.T) []byte {
 	t.Helper()
 	pub, _ := testAuditSigner(t)
 	return pub
+}
+
+func TestEnrolledAuditMLDSALifecycle(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "enrollments.json")
+	store, err := OpenFileEnrollmentStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := defaultFollowerIdentity()
+	issue := func(id string) string {
+		t.Helper()
+		token, err := store.CreateEnrollmentToken(ctx, EnrollmentTokenSpec{
+			TokenID: id, Identity: identity, Expires: testNow.Add(time.Hour), Now: testNow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token.Token
+	}
+	newAuditKey := func() conductor.SignatureKey {
+		t.Helper()
+		partnerPath := filepath.Join(t.TempDir(), "audit.mldsa.json")
+		hexKey, err := pqsig.GenerateKeyFile(partnerPath, string(signing.PurposeAuditBatchSigning))
+		if err != nil {
+			t.Fatal(err)
+		}
+		partner, err := pqsig.ParsePublicKey(hexKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, _ := testAuditSigner(t)
+		return conductor.SignatureKey{PublicKey: pub, KeyPurpose: signing.PurposeAuditBatchSigning, MLDSAPublicKey: partner}
+	}
+	key := newAuditKey()
+	req := ConsumeEnrollmentTokenRequest{Token: issue("token-first"), AuditKeyID: "audit-first", AuditKey: key, Now: testNow}
+	if _, err := store.ConsumeEnrollmentToken(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenFileEnrollmentStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := store.ResolveEnrolledAuditKey(identity, req.AuditKeyID)
+	if err != nil || resolved.MLDSAPublicKey == nil || pqsig.KeyID(resolved.MLDSAPublicKey) != pqsig.KeyID(key.MLDSAPublicKey) {
+		t.Fatalf("reopened store lost audit partner: %v", err)
+	}
+	if _, err := store.RemoveEnrolledFollower(ctx, RemoveEnrolledFollowerRequest{
+		Identity: identity, Now: testNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ResolveEnrolledAuditKey(identity, req.AuditKeyID); !errors.Is(err, errFollowerDecommissioned) {
+		t.Fatalf("retired signer resolution = %v", err)
+	}
+	req.Token = issue("token-second")
+	req.AuditKeyID = "audit-second"
+	req.AuditKey.MLDSAPublicKey = nil
+	if _, err := store.ConsumeEnrollmentToken(ctx, req); !errors.Is(err, ErrAuditKeyRequired) {
+		t.Fatalf("classical-only re-enrollment = %v", err)
+	}
+	req.AuditKey = newAuditKey()
+	if _, err := store.ConsumeEnrollmentToken(ctx, req); err != nil {
+		t.Fatalf("replacement audit pair enrollment = %v", err)
+	}
+	resolved, err = store.ResolveEnrolledAuditKey(identity, req.AuditKeyID)
+	if err != nil || resolved.MLDSAPublicKey == nil || pqsig.KeyID(resolved.MLDSAPublicKey) != pqsig.KeyID(req.AuditKey.MLDSAPublicKey) {
+		t.Fatalf("resolve replacement pair = %v", err)
+	}
 }

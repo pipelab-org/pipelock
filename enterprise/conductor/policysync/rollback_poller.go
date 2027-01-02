@@ -32,9 +32,10 @@ const (
 	RollbackAuthorizationsPath = "/api/v1/conductor/rollback-authorizations"
 
 	// defaultRollbackResponseBytes caps the rollback-authorization response body.
-	// A RollbackAuthorization is small metadata plus signatures; 64 KiB matches
-	// the remote-kill poller's cap and bounds memory against a hostile leader.
-	defaultRollbackResponseBytes = 64 * 1024
+	// Cover any rollback message accepted by the leader's publish cap (including
+	// multi-signer ML-DSA proofs) plus JSON response wrapper overhead while still
+	// bounding memory against a hostile leader.
+	defaultRollbackResponseBytes = conductor.MaxPolicyBundleJSONBytes + 64*1024
 
 	rollbackPollerUserAgent  = "pipelock-conductor-rollback-sync/1.0"
 	rollbackPollerAcceptedCT = "application/json"

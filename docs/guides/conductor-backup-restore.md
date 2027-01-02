@@ -26,6 +26,8 @@ Back up any separate fleet-sink store, follower recorder directories,
 queues and queue keyrings through their own recovery procedures. Preserve
 the independent key and enrollment records needed to interpret older data.
 
+Preserve both keys for each dual signer. Keep ML-DSA private key files with the corresponding Ed25519 keys in the secret backup. Keep independently recorded roster-root and recovery-root pins with the recovery inventory. Back up the follower's roster and `bundle_cache_dir/.pipelock-state/roster-trust-floor.json` with its cached policy and emergency state. On restore, confirm that the enrollment store and static receiver configuration still require every partner activated since the backup. Reconcile older enrollment records before allowing follower traffic.
+
 ## Create A Backup
 
 ```bash

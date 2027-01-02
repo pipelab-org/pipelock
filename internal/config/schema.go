@@ -684,26 +684,28 @@ type Conductor struct {
 	// these labels at startup, so changing them requires a restart, not a hot
 	// reload (conductorRuntimeChanged forces conductor settings to be
 	// restart-only).
-	Labels                     map[string]string    `yaml:"labels"`
-	TrustRosterPath            string               `yaml:"trust_roster_path"`
-	TrustRosterRootFingerprint string               `yaml:"trust_roster_root_fingerprint"`
-	ServerCAFile               string               `yaml:"server_ca_file"`
-	ClientCertPath             string               `yaml:"client_cert_path"`
-	ClientKeyPath              string               `yaml:"client_key_path"`
-	BundleCacheDir             string               `yaml:"bundle_cache_dir"`
-	DurableAuditQueueDir       string               `yaml:"durable_audit_queue_dir"`
-	DurableAuditQueueKeyring   string               `yaml:"durable_audit_queue_keyring"`
-	EnrollmentTokenPath        string               `yaml:"enrollment_token_path"`
-	AuditSigningKeyID          string               `yaml:"audit_signing_key_id"`
-	RecorderKeyID              string               `yaml:"recorder_key_id"`
-	PollInterval               string               `yaml:"poll_interval"`
-	HonorRemoteKillSwitch      bool                 `yaml:"honor_remote_kill_switch"`
-	EmergencyStream            *bool                `yaml:"emergency_stream"`
-	CreatedSkewSeconds         int                  `yaml:"created_skew_seconds"`
-	MaxMinVersionMajorSkew     int                  `yaml:"max_min_version_major_skew"`
-	MaxMinVersionMinorSkew     int                  `yaml:"max_min_version_minor_skew"`
-	MaxCapabilityThreshold     int                  `yaml:"max_capability_threshold"`
-	StalePolicy                ConductorStalePolicy `yaml:"stale_policy"`
+	Labels                        map[string]string    `yaml:"labels"`
+	TrustRosterPath               string               `yaml:"trust_roster_path"`
+	TrustRosterRootFingerprint    string               `yaml:"trust_roster_root_fingerprint"`
+	TrustRosterRootMLDSAPublicKey string               `yaml:"trust_roster_root_mldsa_public_key"`
+	ServerCAFile                  string               `yaml:"server_ca_file"`
+	ClientCertPath                string               `yaml:"client_cert_path"`
+	ClientKeyPath                 string               `yaml:"client_key_path"`
+	BundleCacheDir                string               `yaml:"bundle_cache_dir"`
+	DurableAuditQueueDir          string               `yaml:"durable_audit_queue_dir"`
+	DurableAuditQueueKeyring      string               `yaml:"durable_audit_queue_keyring"`
+	EnrollmentTokenPath           string               `yaml:"enrollment_token_path"`
+	AuditSigningKeyID             string               `yaml:"audit_signing_key_id"`
+	AuditMLDSASigningKeyPath      string               `yaml:"audit_mldsa_signing_key_path"`
+	RecorderKeyID                 string               `yaml:"recorder_key_id"`
+	PollInterval                  string               `yaml:"poll_interval"`
+	HonorRemoteKillSwitch         bool                 `yaml:"honor_remote_kill_switch"`
+	EmergencyStream               *bool                `yaml:"emergency_stream"`
+	CreatedSkewSeconds            int                  `yaml:"created_skew_seconds"`
+	MaxMinVersionMajorSkew        int                  `yaml:"max_min_version_major_skew"`
+	MaxMinVersionMinorSkew        int                  `yaml:"max_min_version_minor_skew"`
+	MaxCapabilityThreshold        int                  `yaml:"max_capability_threshold"`
+	StalePolicy                   ConductorStalePolicy `yaml:"stale_policy"`
 }
 
 // ConductorStalePolicy controls local behavior after the active bundle expires.

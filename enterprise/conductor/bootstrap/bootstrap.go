@@ -8,7 +8,6 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
@@ -25,8 +24,10 @@ import (
 
 	conductorcore "github.com/luckyPipewrench/pipelock/enterprise/conductor"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
+	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 )
 
@@ -73,6 +74,7 @@ type Options struct {
 	ListenHost    string
 	ConductorPort int
 	Validity      time.Duration
+	TLSKeyType    certgen.KeyType
 	// Force regenerates material in place even when a complete prior bootstrap
 	// is present. Without it, a complete directory is reused (idempotent) and a
 	// partial/foreign directory fails closed.
@@ -87,13 +89,15 @@ type Options struct {
 
 // Result reports what a bootstrap produced. Proof is nil when SkipProof is set.
 type Result struct {
-	Layout          Layout
-	Identity        controlplane.FollowerIdentity
-	TrustDomain     string
-	ConductorID     string
-	ConductorURL    string
-	RootFingerprint string
-	LicensePubHex   string
+	Layout           Layout
+	Identity         controlplane.FollowerIdentity
+	TrustDomain      string
+	ConductorID      string
+	ConductorURL     string
+	RootFingerprint  string
+	rootMLDSAPin     string
+	controlMLDSAPins map[string]string
+	LicensePubHex    string
 	// Reused is true when a complete prior bootstrap was found and its material
 	// was reused unchanged (no double-issue).
 	Reused bool
@@ -103,32 +107,37 @@ type Result struct {
 // manifest is the on-disk completion sentinel, written last and atomically so
 // its presence means "a prior bootstrap finished writing every artifact".
 type manifest struct {
-	Schema          int       `json:"schema"`
-	CreatedAt       time.Time `json:"created_at"`
-	TrustDomain     string    `json:"trust_domain"`
-	OrgID           string    `json:"org_id"`
-	FleetID         string    `json:"fleet_id"`
-	InstanceID      string    `json:"instance_id"`
-	Environment     string    `json:"environment"`
-	ConductorID     string    `json:"conductor_id"`
-	ConductorURL    string    `json:"conductor_url"`
-	RootFingerprint string    `json:"root_fingerprint"`
+	TLSKeyType          certgen.KeyType `json:"tls_key_type,omitempty"`
+	Schema              int             `json:"schema"`
+	CreatedAt           time.Time       `json:"created_at"`
+	TrustDomain         string          `json:"trust_domain"`
+	OrgID               string          `json:"org_id"`
+	FleetID             string          `json:"fleet_id"`
+	InstanceID          string          `json:"instance_id"`
+	Environment         string          `json:"environment"`
+	ConductorID         string          `json:"conductor_id"`
+	ConductorURL        string          `json:"conductor_url"`
+	RootFingerprint     string          `json:"root_fingerprint"`
+	RootMLDSAPublicKey  string          `json:"root_mldsa_public_key,omitempty"`
+	AuditMLDSAPublicKey string          `json:"audit_mldsa_public_key,omitempty"`
 }
 
 // materialSet carries the in-memory artifacts the live proof needs. It is the
 // product of generation and the result of loading a reused directory, so the
 // proof path is identical whether material is fresh or reused.
 type materialSet struct {
-	caCert          *x509.Certificate
-	caKey           *ecdsa.PrivateKey
-	serverCert      tls.Certificate
-	clientCert      tls.Certificate
-	auditKey        ed25519.PrivateKey
-	rootFingerprint string
-	licensePubHex   string
-	publisherToken  string
-	auditorToken    string
-	adminToken      string
+	caCert           *x509.Certificate
+	serverCert       tls.Certificate
+	clientCert       tls.Certificate
+	auditKey         ed25519.PrivateKey
+	auditPartner     *pqsig.PrivateKey
+	rootMLDSAPin     string
+	controlMLDSAPins map[string]string
+	rootFingerprint  string
+	licensePubHex    string
+	publisherToken   string
+	auditorToken     string
+	adminToken       string
 }
 
 // Run performs a dev-fleet bootstrap: it ensures the material set exists
@@ -160,14 +169,16 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	result := &Result{
-		Layout:          layout,
-		Identity:        identity,
-		TrustDomain:     opts.TrustDomain,
-		ConductorID:     opts.ConductorID,
-		ConductorURL:    opts.conductorURL(),
-		RootFingerprint: material.rootFingerprint,
-		LicensePubHex:   material.licensePubHex,
-		Reused:          reused,
+		Layout:           layout,
+		Identity:         identity,
+		TrustDomain:      opts.TrustDomain,
+		ConductorID:      opts.ConductorID,
+		ConductorURL:     opts.conductorURL(),
+		RootFingerprint:  material.rootFingerprint,
+		rootMLDSAPin:     material.rootMLDSAPin,
+		controlMLDSAPins: material.controlMLDSAPins,
+		LicensePubHex:    material.licensePubHex,
+		Reused:           reused,
 	}
 
 	if opts.SkipProof {
@@ -199,20 +210,39 @@ func ensureMaterial(layout Layout, opts Options, identity controlplane.FollowerI
 		return nil, false, err
 	}
 
-	switch {
-	case manifestExists && !opts.Force:
-		m, err := loadManifest(layout.ManifestPath)
-		if err != nil {
+	var m manifest
+	if manifestExists {
+		m, err = loadManifest(layout.ManifestPath)
+		if err != nil && !opts.Force {
 			return nil, false, fmt.Errorf("loading existing bootstrap manifest (use --force to regenerate): %w", err)
 		}
+		if err == nil {
+			// Earlier manifests could only describe ECDSA P-256 material.
+			if m.TLSKeyType == "" {
+				m.TLSKeyType = certgen.ECDSAP256
+			}
+			if m.TLSKeyType != opts.TLSKeyType {
+				return nil, false, tlsKeyTypeMismatch(m.TLSKeyType, opts.TLSKeyType)
+			}
+		}
+	}
+
+	if opts.Force && materialExists && m.TLSKeyType == "" {
+		if err := checkPartialTLSKeyType(layout, opts.TLSKeyType); err != nil {
+			return nil, false, err
+		}
+	}
+
+	switch {
+	case manifestExists && !opts.Force:
 		if err := validateManifest(m, opts, identity); err != nil {
 			return nil, false, fmt.Errorf("existing bootstrap manifest does not match this invocation (use --force to regenerate): %w", err)
 		}
-		material, err := loadMaterial(layout)
+		material, err := loadMaterial(layout, m)
 		if err != nil {
 			return nil, false, fmt.Errorf("loading existing fleet material (use --force to regenerate): %w", err)
 		}
-		if material.rootFingerprint != m.RootFingerprint {
+		if !strings.EqualFold(material.rootFingerprint, m.RootFingerprint) {
 			return nil, false, fmt.Errorf("existing bootstrap manifest root_fingerprint %q does not match roster root %q (use --force to regenerate)",
 				m.RootFingerprint, material.rootFingerprint)
 		}
@@ -227,25 +257,31 @@ func ensureMaterial(layout Layout, opts Options, identity controlplane.FollowerI
 		if err != nil {
 			return nil, false, err
 		}
-		if err := writeManifest(layout, opts, identity, material.rootFingerprint); err != nil {
+		if err := writeManifest(layout, opts, identity, material); err != nil {
 			return nil, false, err
 		}
 		return material, false, nil
 	}
 }
 
-func writeManifest(layout Layout, opts Options, identity controlplane.FollowerIdentity, rootFingerprint string) error {
+func writeManifest(layout Layout, opts Options, identity controlplane.FollowerIdentity, material *materialSet) error {
 	m := manifest{
-		Schema:          manifestSchema,
-		CreatedAt:       opts.Now().UTC(),
-		TrustDomain:     opts.TrustDomain,
-		OrgID:           identity.OrgID,
-		FleetID:         identity.FleetID,
-		InstanceID:      identity.InstanceID,
-		Environment:     identity.Environment,
-		ConductorID:     opts.ConductorID,
-		ConductorURL:    opts.conductorURL(),
-		RootFingerprint: rootFingerprint,
+		Schema:              manifestSchema,
+		CreatedAt:           opts.Now().UTC(),
+		TrustDomain:         opts.TrustDomain,
+		OrgID:               identity.OrgID,
+		FleetID:             identity.FleetID,
+		InstanceID:          identity.InstanceID,
+		Environment:         identity.Environment,
+		ConductorID:         opts.ConductorID,
+		ConductorURL:        opts.conductorURL(),
+		RootFingerprint:     material.rootFingerprint,
+		RootMLDSAPublicKey:  material.rootMLDSAPin,
+		AuditMLDSAPublicKey: pqsig.EncodePublicKey(material.auditPartner.PublicKey()),
+	}
+	// Omit tls_key_type for the default ECDSA P-256 profile.
+	if opts.TLSKeyType != certgen.ECDSAP256 {
+		m.TLSKeyType = opts.TLSKeyType
 	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -307,6 +343,9 @@ func validateManifest(m manifest, opts Options, identity controlplane.FollowerId
 	if m.RootFingerprint == "" {
 		return errors.New("manifest root_fingerprint is empty")
 	}
+	if (m.RootMLDSAPublicKey == "") != (m.AuditMLDSAPublicKey == "") {
+		return errors.New("manifest ML-DSA root and audit pins must be present together")
+	}
 	return nil
 }
 
@@ -345,6 +384,9 @@ func normalize(opts *Options) {
 	if opts.Validity <= 0 {
 		opts.Validity = defaultValidity
 	}
+	if opts.TLSKeyType == "" {
+		opts.TLSKeyType = certgen.ECDSAP256
+	}
 	if opts.Now == nil {
 		opts.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -356,6 +398,9 @@ func normalize(opts *Options) {
 func validateOptions(opts Options) error {
 	if opts.Dir == "" {
 		return errors.New("bootstrap: --dir is required")
+	}
+	if err := certgen.CheckKeyType(opts.TLSKeyType); err != nil {
+		return fmt.Errorf("bootstrap --tls-key-type: %w", err)
 	}
 	if !envelope.IsValidTrustDomain(opts.TrustDomain) {
 		return fmt.Errorf("bootstrap: trust-domain %q must be a DNS-shaped SPIFFE trust domain", opts.TrustDomain)
@@ -447,6 +492,7 @@ func layoutMaterialPaths(layout Layout) []string {
 		layout.FollowerClientCertPath,
 		layout.FollowerClientKeyPath,
 		layout.FollowerAuditKeyPath,
+		layout.FollowerAuditMLDSAKeyPath,
 		layout.FollowerAuditPubPath,
 		layout.FollowerConfigPath,
 		layout.FollowerBundleCacheDir,
@@ -463,6 +509,14 @@ func layoutMaterialPaths(layout Layout) []string {
 		layout.RemoteKillSecondPubPath,
 		layout.RollbackKeyPath,
 		layout.RollbackPubPath,
+		layout.RollbackSecondKeyPath,
+		layout.RollbackSecondPubPath,
+		partnerPath(layout.RosterRootKeyPath),
+		partnerPath(layout.PolicySigningKeyPath),
+		partnerPath(layout.RemoteKillKeyPath),
+		partnerPath(layout.RemoteKillSecondKeyPath),
+		partnerPath(layout.RollbackKeyPath),
+		partnerPath(layout.RollbackSecondKeyPath),
 		layout.LicenseKeyPath,
 		layout.LicensePubPath,
 		layout.LicenseTokenPath,

@@ -131,6 +131,36 @@ set an audit key ID explicitly, use it consistently for enrollment, static
 trust and fleet reports. Choose distinct audit IDs for different signing
 keys. The static resolver rejects repeated IDs even across followers.
 
+### Roll out ML-DSA-87 partners
+
+1. Upgrade the Conductor, followers, standalone audit sinks, and offline batch-verification tools. Older verifiers that support Ed25519 alone reject the new proof algorithm. Keep the classical artifacts and pins in place during this step.
+2. Generate one partner per signer with `pipelock signing key generate-mldsa --purpose PURPOSE --out PATH`. Use the same purpose as the Ed25519 key. Keep each private pair with its owner and record its public keys together. The command prints the ML-DSA public key in hex.
+3. Enable dual proofs on the upgraded signers. Use `--mldsa-signing-key PATH` for policy publish, `--mldsa-signing-key KEY_ID=PATH` once per participating kill, resume, or rollback signer, and `--stream-switch-mldsa-signing-key KEY_ID=PATH` for stream-switch approvers. Set `conductor.audit_mldsa_signing_key_path` on the follower. Drain old audit batches before pinning the audit partner. Publish a dual-signed current policy and confirm every follower has applied it. For one-step rollback, publish a second and confirm it the same way; otherwise rollback to the classical-only bundle is refused once pinned. Refresh persisted kill or resume records with fresh counters before requiring the corresponding partner on a follower. A cached classical-only record for a newly pinned signer fails signature verification on restart or rollback.
+4. Build and verify the dual-signed roster. Pass `--mldsa-root-key PATH` to `signing roster build`, and add `mldsa=HEX` to each participating `--include`. Verify with both `--root-fingerprint` and `--mldsa-root-public-key HEX`. Distribute the roster and the independently confirmed root pins to each follower. Set `conductor.trust_roster_root_mldsa_public_key` alongside the existing fingerprint. Add `mldsa=HEX` to the corresponding `--trusted-control-key` on the leader and to static `--trusted-audit-key` specs on the leader, audit sink, or offline fleet-report command. For manual enrollment use `conductor enroll --audit-mldsa-key-file PATH` alongside the audit key. Auto-enrollment registers the partner from the follower config. For an already enrolled follower, use the [audit key rotation procedure](#17-rotate-certs-and-keys) and enroll the pair under a new audit signer ID.
+5. Restart each changed component. Check fresh policy, kill/resume, and audit delivery using the pins. Conductor settings are restart-only and an attempted pin or signer-path removal on reload is logged. Once a follower authenticates a dual roster, it records the ML-DSA requirement in `bundle_cache_dir/.pipelock-state/roster-trust-floor.json`. Preserve that file across bundle resets, restarts, and recovery. It rejects a roster that reintroduces a previously paired signer ID or classical key for the same purpose without a partner.
+
+If contract lock reads the same roster, set its own root pin before you distribute the dual-signed roster. See [activate with Ed25519 and ML-DSA-87](learn-and-lock.md#activate-with-ed25519-and-ml-dsa-87).
+
+| Key purpose | Private partner lives with | Verifier trust |
+|---|---|---|
+| `roster-root` | Offline roster root | Follower config pin and `signing roster verify --mldsa-root-public-key` |
+| `recovery-root` | Offline recovery root | `signing recovery verify --mldsa-root-public-key` |
+| `policy-bundle-signing` | Policy publisher | Signed roster |
+| `remote-kill-signing` | Each kill or resume approver | Signed roster and leader control-key flag |
+| `policy-bundle-rollback` | Each rollback or stream-switch approver | Signed roster and leader control-key flag for rollback |
+| `audit-batch-signing` | Follower | Enrollment, static audit-key flags, and `mldsa_public_key` in retained batch approvals |
+
+For a root rotation, prepare a JSON transition body with `schema_version`, `root_kind`, `old_fingerprint`, `new_fingerprint`, `effective_at`, and `reason`. Use `signing transition sign --body PATH --out PATH` with the old and new `--old-signing-key` and `--new-signing-key` files and their `--old-mldsa-signing-key` and `--new-mldsa-signing-key` partners. Verify with the current Ed25519 pin and both ML-DSA pins (`--old-mldsa-public-key` and `--new-mldsa-public-key`) before updating trust. The old root signs the replacement partner's public key as part of the transition body.
+
+For recovery, prepare a JSON authorization body with `schema_version`, `target_roster_hash`, `issued_at`, `expires_at`, `operator_identity`, and `reason`. Use `signing recovery sign --body PATH --out PATH --signing-key PATH --mldsa-signing-key PATH`. Verify with the independently recorded recovery pins and `--expected-target-roster-hash` before installing the replacement roster and its pins. A recovery authorization is valid for at most one hour.
+
+If an active `policy-bundle-signing` or `remote-kill-signing` key pair is lost or compromised and immediately revoked (`status=revoked`) before followers receive replacement artifacts, cached local state signed by the revoked key fails verification on restart. Publish a fresh policy bundle (or a fresh remote-kill/resume decision) signed by the active replacement key(s) on Conductor, then run dry-run followed by `--confirm` on each affected follower:
+
+- `pipelock conductor follower reset-bundle-state --state-dir <conductor.bundle_cache_dir> --confirm` to clear cached policy-bundle state (preserves `roster-trust-floor.json`).
+- `pipelock conductor follower reset-replay-state --state-dir <conductor.bundle_cache_dir> --confirm` to reset persisted remote-kill replay state.
+
+Restart the follower afterward so it re-fetches and verifies the authoritative state from Conductor.
+
 ## 2. Build the signed trust roster
 
 Followers pin a **trust roster** — a signed list of which public keys are
@@ -1130,10 +1160,19 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
   one `status=revoked` to retire it), re-sign and redistribute the roster, then
   publish future bundles with the new key. Followers pin the roster by root
   fingerprint, so the **roster root** is the long-lived anchor — keep it offline.
+  If you immediately revoke the active signer (for example after key loss or
+  compromise) while followers still hold a cached bundle signed by it, publish a
+  fresh bundle with the replacement key, run
+  `pipelock conductor follower reset-bundle-state --state-dir <conductor.bundle_cache_dir>`
+  (dry-run first, then `--confirm`) on affected followers, and restart them.
 - **Threshold keys (kill / rollback).** Rotate per approver: generate a fresh
   approver key, update the roster and the Conductor `--trusted-control-key`
   flags, revoke the old one. The threshold means losing one approver key does not
-  compromise the authority.
+  compromise the authority. If an immediate revocation invalidates a follower's
+  persisted remote-kill decision, publish a fresh kill or resume decision with
+  the active threshold keys, run
+  `pipelock conductor follower reset-replay-state --state-dir <conductor.bundle_cache_dir>`
+  (dry-run first, then `--confirm`) on affected followers, and restart them.
 - **Recorder and audit signing keys.** This is the key at
   `flight_recorder.signing_key_path`: it signs both the local receipt chain and
   the follower's Conductor audit batches. A local key transition does not
@@ -1188,6 +1227,7 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
   `dead/` for [offline comparison](receipt-verification.md#checking-a-retained-batch-after-an-outage).
   A normal shutdown cannot deliver a batch that
   is already older than the freshness window.
+- **ML-DSA partners.** Rotate each approver or follower as a pair. Distribute a new signed roster or update the receiver's trust before retiring the old pair. Revoke the roster entry to revoke both keys and retain their public halves for historical checks. If an active policy-bundle or remote-kill pair is lost or immediately revoked while followers still hold cached state signed by it, publish replacement state under the active pair(s) and run `pipelock conductor follower reset-bundle-state` and/or `pipelock conductor follower reset-replay-state` (`--state-dir <conductor.bundle_cache_dir> --confirm` after a dry run) before restarting affected followers. `reset-bundle-state` keeps `roster-trust-floor.json` intact. Drain and reconcile audit batches with the old pin before replacing an enrolled pair.
 - **Operator tokens.** Tokens are file-mounted. Rotate by writing a new token to
   the Secret and restarting the consuming server; there is no in-flight token
   refresh.

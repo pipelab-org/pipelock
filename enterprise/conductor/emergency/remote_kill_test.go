@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -1074,4 +1075,51 @@ func signedRemoteKill(t *testing.T, counter uint64, state conductor.KillSwitchSt
 		}
 	}
 	return msg, resolver
+}
+
+// The largest kill a follower accepts must still be readable after a restart.
+func TestLargestDualSignedKillSurvivesRestart(t *testing.T) {
+	msg, _ := signedRemoteKill(t, 12, conductor.KillSwitchActive)
+	msg.Reason = strings.Repeat("<", conductor.MaxReasonBytes) // six bytes each once escaped
+	preimage, err := msg.SignablePreimage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]conductor.SignatureKey{}
+	msg.Signatures = nil
+	for _, id := range []string{"signer-1", "signer-2", "signer-3", "signer-4"} {
+		public, private, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "key.json")
+		if _, err := pqsig.GenerateKeyFile(path, string(signing.PurposeRemoteKillSigning)); err != nil {
+			t.Fatal(err)
+		}
+		partner, err := pqsig.LoadKeyFile(path, string(signing.PurposeRemoteKillSigning))
+		if err != nil {
+			t.Fatal(err)
+		}
+		proofs, err := conductor.SignProofs(conductor.DomainRemoteKill, signing.PurposeRemoteKillSigning, id, preimage, private, partner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg.Signatures = append(msg.Signatures, proofs...)
+		keys[id] = conductor.SignatureKey{PublicKey: public, MLDSAPublicKey: partner.PublicKey(), KeyPurpose: signing.PurposeRemoteKillSigning}
+	}
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	applier := func(ks *captureKillSwitch) *RemoteKillApplier {
+		return &RemoteKillApplier{
+			OrgID: "org-main", FleetID: "prod", InstanceID: "pl-prod-1", StatePath: statePath, KillSwitch: ks,
+			Resolver: func(id string) (conductor.SignatureKey, error) { return keys[id], nil },
+			Now:      func() time.Time { return testNow },
+		}
+	}
+	if err := applier(&captureKillSwitch{}).Apply(msg); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &captureKillSwitch{}
+	if err := applier(restarted).RestorePersistedState(); err != nil || !restarted.active {
+		t.Fatalf("after restart: active %v, error %v", restarted.active, err)
+	}
 }

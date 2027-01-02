@@ -262,6 +262,33 @@ var (
 	errTransportSentinel = errors.New("transport")
 )
 
+func TestRollbackPollerAcceptsMultiSignerMLDSAPayloadOver64KiB(t *testing.T) {
+	auth, _ := mkRollbackAuth(t)
+	for range 12 {
+		auth.Signatures = append(auth.Signatures, conductor.SignatureProof{
+			SignerKeyID: "rollback-1",
+			Algorithm:   "ml-dsa-65",
+			Signature:   strings.Repeat("a", 6600),
+		})
+	}
+	body, err := json.Marshal(auth)
+	if err != nil {
+		t.Fatalf("Marshal(auth): %v", err)
+	}
+	if len(body) <= 64*1024 {
+		t.Fatalf("test fixture size = %d bytes, want > 65536", len(body))
+	}
+	doer := &stubDoer{steps: []step{{status: http.StatusOK, body: body}}}
+	applier := &stubRollbackApplier{}
+	p := newTestRollbackPoller(t, doer, okProvider(), applier)
+	if err := p.PollOnce(t.Context()); err != nil {
+		t.Fatalf("PollOnce() error on %d-byte payload = %v", len(body), err)
+	}
+	if got := applier.calls(); got != 1 {
+		t.Fatalf("applier calls = %d, want 1", got)
+	}
+}
+
 func TestRollbackPollerHappyPathDecodesAndSendsAllParams(t *testing.T) {
 	wantAuth, authJSON := mkRollbackAuth(t)
 	doer := &stubDoer{steps: []step{{status: http.StatusOK, body: authJSON}}}

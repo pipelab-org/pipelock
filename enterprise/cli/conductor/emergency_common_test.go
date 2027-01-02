@@ -830,7 +830,7 @@ func TestSignEmergencyPreimagePropagatesError(t *testing.T) {
 		t.Fatalf("loadSigningKeys: %v", err)
 	}
 	wantErr := errors.New("preimage boom")
-	if _, err := signEmergencyPreimage(func() ([]byte, error) { return nil, wantErr }, signing.PurposeRemoteKillSigning, keys); !errors.Is(err, wantErr) {
+	if _, err := signEmergencyPreimage(func() ([]byte, error) { return nil, wantErr }, signing.PurposeRemoteKillSigning, keys, conductorcore.DomainRemoteKill); !errors.Is(err, wantErr) {
 		t.Fatalf("signEmergencyPreimage error = %v, want preimage error", err)
 	}
 }

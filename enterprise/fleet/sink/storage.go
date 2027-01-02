@@ -209,7 +209,7 @@ func (s *Store) Put(ctx context.Context, batch acceptedBatch, informational []st
 	if err != nil {
 		return PutResult{}, fmt.Errorf("marshal audit batch envelope: %w", err)
 	}
-	keyIDsJSON, err := json.Marshal(signatureKeyIDs(batch.Envelope.Signatures))
+	keyIDsJSON, err := json.Marshal(conductor.Ed25519SignerIDs(batch.Envelope.Signatures))
 	if err != nil {
 		return PutResult{}, fmt.Errorf("marshal signature key ids: %w", err)
 	}
@@ -413,14 +413,6 @@ func detectFork(ctx context.Context, tx *sql.Tx, env conductor.AuditBatchEnvelop
 		return ns, ErrForkDetected
 	}
 	return ns, nil
-}
-
-func signatureKeyIDs(signatures []conductor.SignatureProof) []string {
-	out := make([]string, 0, len(signatures))
-	for _, sig := range signatures {
-		out = append(out, sig.SignerKeyID)
-	}
-	return out
 }
 
 func normalizeLimit(limit int) int {
