@@ -8,7 +8,9 @@ package contain
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -40,6 +42,12 @@ func checkRetainedWitnessKeyOwner(env *installEnv, path string) error {
 	if st.Uid == uint32(proxyUID) {
 		return nil
 	}
+	// stepChownToProxy("config") recursively transfers ownership of env.configDir
+	// to the proxy service account after migration, so regular files already under
+	// env.configDir will be repaired by the installer itself.
+	if env.configDir != "" && witnessPathWithinDir(env.configDir, path) {
+		return nil
+	}
 	// In unprivileged unit tests, temp files are owned by os.Geteuid() while
 	// stubbed lookupUser reports a synthetic proxy UID. Always enforce when
 	// running as root (production install) or when the file reports an owner
@@ -49,9 +57,25 @@ func checkRetainedWitnessKeyOwner(env *installEnv, path string) error {
 		return nil
 	}
 	return fmt.Errorf(
-		"retained witness key %s is owned by uid %d, not proxy user %s (uid %d); "+
-			"run 'sudo chown %s:%s %s && sudo chmod 0600 %s'",
+		"retained witness key %q is owned by uid %d, not proxy user %s (uid %d); "+
+			"run 'sudo chown %s:%s %q && sudo chmod 0600 %q'",
 		path, st.Uid, env.proxyUserName, proxyUID,
 		env.proxyUserName, env.proxyUserName, path, path,
 	)
+}
+
+func witnessPathWithinDir(baseDir, target string) bool {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(target)
+	if resolvedBase, err := filepath.EvalSymlinks(cleanBase); err == nil {
+		cleanBase = resolvedBase
+	}
+	if resolvedTarget, err := filepath.EvalSymlinks(cleanTarget); err == nil {
+		cleanTarget = resolvedTarget
+	}
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

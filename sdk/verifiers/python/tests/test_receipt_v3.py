@@ -653,3 +653,14 @@ def test_hold_cardinality_does_not_fill_decision_index(monkeypatch):
     assert not future and not full
     assert db.execute("SELECT count(*) FROM hold_owners").fetchone()[0] == 2
     db.close()
+
+
+def test_receipt_head_witness_sidecars_not_counted_as_ignored() -> None:
+    from pipelock_aarp_verify.v3.verify import _RECEIPT_WITNESS_NAME
+
+    hex64 = "0123456789abcdef" * 4
+    for kind in ("legacy", "v3", "group"):
+        assert _RECEIPT_WITNESS_NAME.fullmatch(f"receipt-witness-{kind}-{hex64}.json")
+    assert not _RECEIPT_WITNESS_NAME.fullmatch(f"receipt-witness-other-{hex64}.json")
+    assert not _RECEIPT_WITNESS_NAME.fullmatch("receipt-witness-v3-short.json")
+    assert not _RECEIPT_WITNESS_NAME.fullmatch(f"receipt-witness-v3-{hex64}.txt")

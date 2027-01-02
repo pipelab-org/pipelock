@@ -21,6 +21,17 @@ func exampleHead() Head {
 }
 
 func TestHeadRejectsInvalidFields(t *testing.T) {
+	keyPath := filepath.Join(t.TempDir(), "witness.key")
+	if _, err := pqsig.GenerateKeyFile(keyPath, KeyPurpose); err != nil {
+		t.Fatalf("generate witness key: %v", err)
+	}
+	validKey, err := pqsig.LoadKeyFile(keyPath, KeyPurpose)
+	if err != nil {
+		t.Fatalf("load witness key: %v", err)
+	}
+	if _, err := sign(exampleHead(), validKey); err != nil {
+		t.Fatalf("valid exampleHead failed to sign: %v", err)
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*Head)
@@ -35,7 +46,7 @@ func TestHeadRejectsInvalidFields(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			head := exampleHead()
 			tc.change(&head)
-			if _, err := sign(head, nil); err == nil {
+			if _, err := sign(head, validKey); err == nil {
 				t.Fatal("invalid head was signed")
 			}
 		})

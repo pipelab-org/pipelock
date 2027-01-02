@@ -804,7 +804,7 @@ func migrateMediationEnvelopeSigningKey(ctx *configMigrationContext, root *yaml.
 		return nil
 	}
 	if !ok {
-		if !mappingBool(root, []string{"mediation_envelope", "sign"}) {
+		if !mediationEnvelopeSignEnabled(root) {
 			return nil
 		}
 		return validateRetainedKeyFile(ctx, n, field, "signing key", func(effective string) error {
@@ -850,7 +850,7 @@ func migrateFlightRecorderWitnessKey(ctx *configMigrationContext, root *yaml.Nod
 		return nil
 	}
 	if !ok {
-		if !mappingBool(root, []string{"flight_recorder", "enabled"}) {
+		if !flightRecorderEnabled(root) {
 			return nil
 		}
 		return validateRetainedKeyFile(ctx, n, field, "witness key", func(effective string) error {
@@ -906,16 +906,28 @@ func configuredPathIsRelative(raw string) bool {
 	return trimmed != "" && !filepath.IsAbs(trimmed) && !strings.HasPrefix(trimmed, "~")
 }
 
-func mappingBool(root *yaml.Node, path []string) bool {
-	n := getMappingPath(root, path)
-	if n == nil || n.Kind != yaml.ScalarNode {
+func flightRecorderEnabled(root *yaml.Node) bool {
+	var cfg struct {
+		FlightRecorder struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"flight_recorder"`
+	}
+	if root == nil || root.Decode(&cfg) != nil || cfg.FlightRecorder.Enabled == nil {
+		return true
+	}
+	return *cfg.FlightRecorder.Enabled
+}
+
+func mediationEnvelopeSignEnabled(root *yaml.Node) bool {
+	var cfg struct {
+		MediationEnvelope struct {
+			Sign *bool `yaml:"sign"`
+		} `yaml:"mediation_envelope"`
+	}
+	if root == nil || root.Decode(&cfg) != nil || cfg.MediationEnvelope.Sign == nil {
 		return false
 	}
-	var v bool
-	if err := n.Decode(&v); err != nil {
-		return false
-	}
-	return v
+	return *cfg.MediationEnvelope.Sign
 }
 
 func retainedServiceKeyPath(ctx *configMigrationContext, raw, label string) (string, error) {
@@ -1021,7 +1033,7 @@ func migrateFlightRecorderSigningKey(ctx *configMigrationContext, root *yaml.Nod
 	}
 	src, ok := ctx.resolveMigratablePath(n.Value)
 	if !ok {
-		if !mappingBool(root, []string{"flight_recorder", "enabled"}) {
+		if !flightRecorderEnabled(root) {
 			return nil
 		}
 		return validateRetainedKeyFile(ctx, n, field, "signing key", func(effective string) error {

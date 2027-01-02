@@ -872,3 +872,26 @@ mod core_directory_test {
         }
     }
 }
+
+#[cfg(test)]
+mod witness_sidecar_tests {
+    use super::is_receipt_head_witness;
+
+    #[test]
+    fn recognizes_receipt_head_witness_sidecars() {
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for kind in ["legacy", "v3", "group"] {
+            assert!(is_receipt_head_witness(&format!(
+                "receipt-witness-{kind}-{hex64}.json"
+            )));
+        }
+        assert!(!is_receipt_head_witness(
+            "receipt-witness-other-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json"
+        ));
+        assert!(!is_receipt_head_witness("receipt-witness-v3-short.json"));
+        assert!(!is_receipt_head_witness(
+            "receipt-witness-v3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.txt"
+        ));
+        assert!(!is_receipt_head_witness("notes.json"));
+    }
+}

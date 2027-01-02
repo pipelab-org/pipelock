@@ -6,6 +6,7 @@
 package contain
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"os/user"
@@ -78,5 +79,79 @@ func TestMigratePipelockConfigForContain_RefusesRootOwnedRetainedWitnessKey(t *t
 	_, _, err := migratePipelockConfigForContain(env, filepath.Join(t.TempDir(), "pipelock.yaml"), data)
 	if err == nil || !strings.Contains(err.Error(), "chown") {
 		t.Fatalf("root-owned retained witness key = %v, want chown refusal", err)
+	}
+}
+
+func TestMigrateFlightRecorderEnabledDefaultsAndAliases(t *testing.T) {
+	missingKey := filepath.Join(t.TempDir(), "nonexistent-witness.key")
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr bool
+	}{
+		{
+			name:    "omitted enabled defaults true",
+			content: fmt.Sprintf("flight_recorder:\n  witness_key_path: %q\n", missingKey),
+			wantErr: true,
+		},
+		{
+			name:    "null enabled defaults true",
+			content: fmt.Sprintf("flight_recorder:\n  enabled: null\n  witness_key_path: %q\n", missingKey),
+			wantErr: true,
+		},
+		{
+			name:    "alias true validates",
+			content: fmt.Sprintf("x_on: &on true\nflight_recorder:\n  enabled: *on\n  witness_key_path: %q\n", missingKey),
+			wantErr: true,
+		},
+		{
+			name:    "alias false skips",
+			content: fmt.Sprintf("x_off: &off false\nflight_recorder:\n  enabled: *off\n  witness_key_path: %q\n", missingKey),
+			wantErr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, _ := newFakeEnv(t)
+			home := t.TempDir()
+			origLookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				if name == containInstallOperatorUser {
+					return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+				}
+				return origLookup(name)
+			}
+			_, _, err := migratePipelockConfigForContain(env, filepath.Join(t.TempDir(), "pipelock.yaml"), []byte(tc.content))
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestCheckRetainedWitnessKeyOwnerAllowsKeyInsideConfigDir(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	if err := os.MkdirAll(env.configDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(env.configDir, "witness.key")
+	if err := os.WriteFile(keyPath, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origLstat := env.lstat
+	env.lstat = func(path string) (os.FileInfo, error) {
+		info, err := origLstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if filepath.Clean(path) == filepath.Clean(keyPath) {
+			return fakeOwnedFileInfo{FileInfo: info, uid: 0}, nil
+		}
+		return info, nil
+	}
+	if err := checkRetainedWitnessKeyOwner(env, keyPath); err != nil {
+		t.Fatalf("expected key inside env.configDir to be allowed for installer chown, got %v", err)
 	}
 }

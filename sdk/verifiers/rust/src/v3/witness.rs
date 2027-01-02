@@ -432,10 +432,19 @@ mod tests {
 
     #[test]
     fn packet_rejects_json_array_encodings() {
-        let closed_array = br#"[1,"ml-dsa-87","AAAA"]"#;
-        assert_eq!(packet(closed_array).err(), Some((1, "malformed witness packet")));
+        let valid_sig = STANDARD.encode([0u8; 4627]);
+        let closed_array = format!(r#"[1,"ml-dsa-87","{valid_sig}"]"#);
+        assert_eq!(
+            packet(closed_array.as_bytes()).err(),
+            Some((1, "malformed witness packet"))
+        );
 
-        let head_array = br#"{"kind":"pipelock.evidence_witness.v2","version":2,"head":["v3","abc",0,"sha256:0000000000000000000000000000000000000000000000000000000000000000","sha256:0000000000000000000000000000000000000000000000000000000000000000","closed"],"signature":"ml-dsa-87:0000000000000000000000000000000000000000000000000000000000000000:AAAA"}"#;
-        assert_eq!(packet(head_array).err(), Some((1, "malformed witness packet")));
+        let head_array = format!(
+            r#"{{"kind":"receipt-head-witness","version":2,"head":["v3","abc",0,"sha256:0000000000000000000000000000000000000000000000000000000000000000","sha256:0000000000000000000000000000000000000000000000000000000000000000","closed"],"signature":"ml-dsa-87:0000000000000000000000000000000000000000000000000000000000000000:{valid_sig}"}}"#
+        );
+        assert_eq!(
+            packet(head_array.as_bytes()).err(),
+            Some((1, "malformed witness packet"))
+        );
     }
 }

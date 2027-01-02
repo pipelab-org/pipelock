@@ -352,6 +352,20 @@ func TestWitnessInputRejections(t *testing.T) {
 
 func TestWitnessSnapshotRejections(t *testing.T) {
 	paths, receipt := fixture(t, "g05-writer-rollover")
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, "witness.key")
+	pin, err := GenerateKey(keyPath)
+	if err != nil {
+		t.Fatalf("generate witness key: %v", err)
+	}
+	pinPath := write(t, filepath.Join(keyDir, "witness.pub"), []byte(pin))
+	witnessPath := filepath.Join(keyDir, "witness.json")
+	if signed := Sign(t.Context(), paths, receipt, keyPath, witnessPath); signed.ExitCode != 0 {
+		t.Fatalf("sign baseline witness: %+v", signed)
+	}
+	if baseline := Verify(t.Context(), paths, receipt, []string{pinPath}, witnessPath); baseline.ExitCode != 0 {
+		t.Fatalf("verify baseline witness: %+v", baseline)
+	}
 	for _, tc := range []struct {
 		name  string
 		paths []string
@@ -366,7 +380,7 @@ func TestWitnessSnapshotRejections(t *testing.T) {
 			if tc.stop {
 				cancel()
 			}
-			got := Verify(ctx, tc.paths, receipt, nil, "")
+			got := Verify(ctx, tc.paths, receipt, []string{pinPath}, witnessPath)
 			if got.ExitCode != 2 || got.Receipt != "not_verified" {
 				t.Fatalf("verify: %+v", got)
 			}
