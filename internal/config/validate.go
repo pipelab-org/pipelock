@@ -5689,7 +5689,7 @@ func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 		case !fr.Enabled || fr.Dir == "":
 			reason = "requires an enabled recorder with a directory"
 		case fr.ReceiptFormat != ReceiptFormatV3 && (!fr.SignCheckpoints || fr.SigningKeyPath == ""):
-			reason = "legacy witnesses require signed checkpoints"
+			reason = "unsigned checkpoints prevent operational-log witnesses and, for legacy receipts, receipt witnesses"
 		}
 		if reason != "" {
 			*warnings = append(*warnings, Warning{Field: "flight_recorder.witness_key_path", Message: "Automatic receipt witness unavailable: " + reason})

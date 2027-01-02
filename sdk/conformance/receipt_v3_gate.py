@@ -144,7 +144,12 @@ def run_witness_lane(lane, command, witness_root=None):
     for profile in ("witness-v1", "witness-v2"):
         directory = root / profile
         request = json.loads((directory / "request.json").read_bytes())
-        for vector in json.loads((directory / "expect.json").read_bytes()):
+        profile_vectors = json.loads((directory / "expect.json").read_bytes())
+        if not isinstance(profile_vectors, list) or not profile_vectors:
+            print(f"{lane} {profile}: expect.json must contain a non-empty list of vectors", file=sys.stderr)
+            failures += 1
+            continue
+        for vector in profile_vectors:
             packet = vector["witness"]
             flags = ["--key", request["receipt_key"], "--witness", str(directory / packet)]
             for name in vector.get("witness_keys", request["witness_keys"]):
@@ -180,7 +185,7 @@ def main():
             continue
         command = shlex.split(setting)
         failed |= run_lane(lane, command, vectors)
-        if lane in ("TS_V3", "RUST_V3", "PY_V3") and args.corpus == CORPUS:
+        if lane in ("TS_V3", "RUST_V3", "PY_V3") and args.corpus.resolve() == CORPUS.resolve():
             failed |= run_witness_lane(lane, command)
     return int(failed)
 

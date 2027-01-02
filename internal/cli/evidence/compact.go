@@ -260,8 +260,12 @@ func copyCompactWitness(location recorder.EvidenceLocation, session, stage strin
 	if err != nil {
 		return fmt.Errorf("read receipt witness for compaction: %w", err)
 	}
-	if err := atomicfile.WriteNew(filepath.Join(stage, name), data, 0o600); err != nil {
+	dst := filepath.Join(stage, name)
+	if err := atomicfile.WriteNew(dst, data, 0o600); err != nil {
 		return fmt.Errorf("preserve compacted receipt witness: %w", err)
+	}
+	if err := preserveCompactFileMetadata(filepath.Join(location.Dir, name), dst); err != nil {
+		return fmt.Errorf("preserve compacted receipt witness metadata: %w", err)
 	}
 	return nil
 }

@@ -947,6 +947,7 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:
       const dir = path.join(testdata, profile);
       const request = JSON.parse(readFileSync(path.join(dir, "request.json"), "utf8"));
       const vectors = JSON.parse(readFileSync(path.join(dir, "expect.json"), "utf8"));
+      assert.ok(Array.isArray(vectors) && vectors.length > 0, `${profile} expect.json must contain at least one vector`);
       for (const vector of vectors) {
         const entries = vector.inputs.map((name) => [
           path.basename(name),

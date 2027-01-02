@@ -140,7 +140,7 @@ Set `Options::directory` when passing a directory. The returned
 
 ```bash
 pipelock-verifier-rs v3 --key "$PUBLIC_KEY_HEX" \
-  --witness witness.json --witness-key witness.pub receipt.receipt-v3.jsonl
+  --witness witness.json --witness-key witness.pub 00000000000000000000000000000000-0000000000000000.receipt-v3.jsonl
 ```
 
 Use independently obtained pins. Repeat `--witness-key` for rotation. Library

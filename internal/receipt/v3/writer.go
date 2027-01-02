@@ -103,6 +103,7 @@ type StreamWriter struct {
 	witness               *evidencewitness.Worker
 	witnessPreviousSigner string
 	witnessNext           time.Time
+	witnessStream         string
 
 	idleFlushDelay     time.Duration
 	onDelayedSyncError func(error)
@@ -250,20 +251,21 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 		}
 		return nil, err
 	}
+	w.witness = evidencewitness.Start(w.dir, opts.WitnessKeyPath, opts.OnWitnessError)
+	if w.witness != nil && predecessor != nil {
+		w.submitWitnessHead(predecessor.Stream, Position{Seq: predecessor.Seq, Record: predecessor.Record}, w.witnessPreviousSigner, predecessor.Ended)
+	}
 	w.gate <- struct{}{}
 	repairErr := w.replayActionRepairs(ctx, true)
 	w.release()
 	if repairErr != nil {
+		w.witness.Close()
 		if w.active.file != nil {
 			repairErr = errors.Join(repairErr, w.active.file.Close())
 		}
 		return nil, fmt.Errorf("settle pending receipt holds before admitting traffic: %w", repairErr)
 	}
-	w.witness = evidencewitness.Start(w.dir, opts.WitnessKeyPath, opts.OnWitnessError)
 	if w.witness != nil {
-		if prev := predecessor; prev != nil {
-			w.submitWitnessHead(prev.Stream, Position{Seq: prev.Seq, Record: prev.Record}, w.witnessPreviousSigner, prev.Ended)
-		}
 		w.witnessPrefix()
 	}
 	go w.runFlusher()
@@ -808,9 +810,10 @@ func (w *StreamWriter) witnessPrefix() {
 		return
 	}
 	now := time.Now()
-	if now.Before(w.witnessNext) {
+	if w.active.id == w.witnessStream && now.Before(w.witnessNext) {
 		return
 	}
+	w.witnessStream = w.active.id
 	w.witnessNext = now.Add(time.Minute)
 	w.witnessHead(evidencewitness.Prefix)
 }

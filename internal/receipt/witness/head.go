@@ -81,7 +81,7 @@ func verifyHead(ctx context.Context, paths []string, receipt ed25519.PublicKey, 
 		if len(paths) != 1 || !isDirectory(paths[0]) {
 			return report.fail(inputError, report.Witness, errors.New("legacy head witness requires one evidence directory"))
 		}
-		location, err := recorder.ResolveEvidenceLocation(paths[0], "")
+		location, err := recorder.ResolveEvidenceLocation(paths[0], "", recorder.MixedReceiptProfiles)
 		if err != nil {
 			return report.fail(inputError, report.Witness, err)
 		}
