@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 )
 
 // v390Sidecar is the JSON shape a 3.9.0 consumer wrote: generation, context
@@ -297,14 +300,25 @@ func TestResetCRLHighWaterPreservesV2Floor(t *testing.T) {
 		if err := writeCRLHighWater(crlFile, 4); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(crlFile, []byte(`{"version":2}`), 0o600); err != nil {
+		root, rootKey := newDualTestKeys(t)
+		now := time.Now().UTC()
+		v2CRL, err := SignCRLDual(CRLPayload{
+			Generation: 5,
+			IssuedAt:   now.Add(-time.Minute).Unix(),
+			ExpiresAt:  now.Add(time.Hour).Unix(),
+		}, rootKey.ed, rootKey.pq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(crlFile, mustMarshal(t, v2CRL), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := ResetCRLHighWater(crlFile, 5); err != nil {
 			t.Fatalf("reset after fetching v2 CRL: %v", err)
 		}
-		if got, err := advanceCRLHighWater(crlFile, 5, dualVersion); err != nil || got != 5 {
-			t.Fatalf("v2 advance at reset generation = (%d, %v), want (5, nil)", got, err)
+		opts := VerifyOptions{RootPub: root.ed, RootMLDSA: []*pqsig.PublicKey{root.pq}}
+		if _, err := LoadAndVerifyCRLForToken(crlFile, dualTokenPrefix, opts); err != nil {
+			t.Fatalf("LoadAndVerifyCRLForToken after reset with real v2 CRL: %v", err)
 		}
 		if _, err := AdvanceCRLHighWater(crlFile, 6); err == nil || !strings.Contains(err.Error(), "downgrade rejected") {
 			t.Fatalf("v1 advance after v2 reset = %v, want downgrade rejected", err)

@@ -569,12 +569,93 @@ func TestLoadLicenseArtifactSurvivesAtomicReplacement(t *testing.T) {
 		data, err := loadLicenseArtifact(target, MaxCRLFileBytes)
 		if err != nil {
 			close(stop)
-			<-done
+			if werr := <-done; werr != nil {
+				t.Logf("writer goroutine error: %v", werr)
+			}
 			t.Fatalf("loadLicenseArtifact failed during atomic replacement on iter %d: %v", i, err)
 		}
 		if string(data) != string(payloadA) && string(data) != string(payloadB) {
 			close(stop)
-			<-done
+			if werr := <-done; werr != nil {
+				t.Logf("writer goroutine error: %v", werr)
+			}
+			t.Fatalf("loadLicenseArtifact returned unexpected payload %q", string(data))
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatalf("writer goroutine error: %v", err)
+	}
+}
+
+func TestLoadLicenseArtifactSurvivesSymlinkSwap(t *testing.T) {
+	dir := t.TempDir()
+	dirA := filepath.Join(dir, "v1")
+	dirB := filepath.Join(dir, "v2")
+	if err := os.MkdirAll(dirA, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	payloadA := []byte(`{"version":2,"generation":1}`)
+	payloadB := []byte(`{"version":2,"generation":2}`)
+	if err := os.WriteFile(filepath.Join(dirA, "license.crl.json"), payloadA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "license.crl.json"), payloadB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dataLink := filepath.Join(dir, "..data")
+	if err := os.Symlink(dirA, dataLink); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "license.crl.json")
+	if err := os.Symlink(filepath.Join("..data", "license.crl.json"), target); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			nextDir := dirA
+			if i%2 == 1 {
+				nextDir = dirB
+			}
+			tmpLink := filepath.Join(dir, "..data_tmp")
+			_ = os.Remove(tmpLink)
+			if err := os.Symlink(nextDir, tmpLink); err != nil {
+				done <- err
+				return
+			}
+			if err := os.Rename(tmpLink, dataLink); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		data, err := loadLicenseArtifact(target, MaxCRLFileBytes)
+		if err != nil {
+			close(stop)
+			if werr := <-done; werr != nil {
+				t.Logf("writer goroutine error: %v", werr)
+			}
+			t.Fatalf("loadLicenseArtifact failed during symlink swap on iter %d: %v", i, err)
+		}
+		if string(data) != string(payloadA) && string(data) != string(payloadB) {
+			close(stop)
+			if werr := <-done; werr != nil {
+				t.Logf("writer goroutine error: %v", werr)
+			}
 			t.Fatalf("loadLicenseArtifact returned unexpected payload %q", string(data))
 		}
 	}

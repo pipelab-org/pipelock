@@ -199,7 +199,7 @@ func advanceCRLHighWater(crlFile string, generation uint64, version int) (uint64
 		return highWater, errors.New("license CRL downgrade rejected: a v2 CRL was already accepted")
 	}
 	if found && state.Version != dualVersion && version == dualVersion && generation == highWater {
-		return highWater, errors.New("first v2 license CRL must advance the accepted generation (if recovering with reset-highwater before installing the v2 CRL, seed a generation below N)")
+		return highWater, errors.New("first v2 license CRL must advance the accepted generation (when resetting from v1 state, install the v2 CRL before running reset-highwater or seed a lower generation)")
 	}
 	if found && generation < highWater {
 		return highWater, fmt.Errorf("license CRL rollback rejected: generation %d below accepted %d", generation, highWater)
@@ -487,10 +487,8 @@ func inspectResetCRLHighWaterVersion(crlFile string) (int, error) {
 	// does not reject that CRL at the same generation.
 	if version != dualVersion {
 		if data, err := loadLicenseArtifact(crlFile, MaxCRLFileBytes); err == nil {
-			var crl struct {
-				Version int `json:"version"`
-			}
-			if json.Unmarshal(data, &crl) == nil && crl.Version == dualVersion {
+			var crl CRL
+			if json.Unmarshal(data, &crl) == nil && crl.Payload.Version == dualVersion {
 				version = dualVersion
 			}
 		}
