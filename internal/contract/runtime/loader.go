@@ -136,6 +136,7 @@ func (noopMetrics) IncWatcherError()     {}
 // Loader is safe for concurrent use. Current() reads through
 // atomic.Pointer so the proxy hot path never blocks on Reload.
 type Loader struct {
+	watching  atomic.Bool
 	store     store.Store
 	storeDir  string
 	storeOpts store.Options
@@ -604,7 +605,9 @@ func (l *Loader) StartWatch(ctx context.Context, onError func(error)) (stop func
 	var armOnce sync.Once
 	signalArmed := func() { armOnce.Do(func() { close(armed) }) }
 	errCh := make(chan error, 1)
+	l.watching.Store(true)
 	go func() {
+		defer l.watching.Store(false)
 		defer close(done)
 		defer signalArmed()
 		werr := l.watch(wctx, onError, signalArmed)
@@ -666,4 +669,9 @@ func (l *Loader) StartWatch(ctx context.Context, onError func(error)) (stop func
 		}
 	}()
 	return stop, nil
+}
+
+// Watching reports whether a StartWatch goroutine is currently active for this loader.
+func (l *Loader) Watching() bool {
+	return l != nil && l.watching.Load()
 }

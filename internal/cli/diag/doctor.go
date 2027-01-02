@@ -243,13 +243,15 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 func checkDoctorLearnLockRoster(lock config.LearnLock) doctorReportCheck {
 	check := doctorReportCheck{
 		Name: "Learn lock roster", Surface: doctorSurfaceConfig, Status: doctorStatusOK,
-		Detail: "Roster verified against the pinned Ed25519 root.",
+		Configured: lock.Enabled,
+		Detail:     "Roster verified against the pinned Ed25519 root.",
 	}
 	if _, err := activation.LoadRoster(lock.RosterPath, lock.PinnedRootFingerprint, lock.PinnedRootMLDSAPublicKey); err != nil {
 		check.Status = doctorStatusFail
 		check.Detail = err.Error()
 		return check
 	}
+	check.Reachable = true
 	if lock.PinnedRootMLDSAPublicKey != "" {
 		check.Detail = "Roster verified against the pinned Ed25519 and ML-DSA roots."
 	}

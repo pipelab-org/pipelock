@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -34,6 +35,20 @@ func recoverySignCmd() *cobra.Command {
 			}
 			if err := body.Validate(); err != nil {
 				return err
+			}
+			issuedAt, err := time.Parse(time.RFC3339, body.IssuedAt)
+			if err != nil {
+				return err
+			}
+			expiresAt, err := time.Parse(time.RFC3339, body.ExpiresAt)
+			if err != nil {
+				return err
+			}
+			if !expiresAt.After(issuedAt) {
+				return fmt.Errorf("recovery authorization expires_at must be after issued_at")
+			}
+			if expiresAt.Sub(issuedAt) > time.Hour {
+				return fmt.Errorf("recovery authorization lifetime exceeds 1h")
 			}
 			_, _, priv, err := loadKeyFile(key, domsigning.PurposeRecoveryRoot)
 			if err != nil {

@@ -100,7 +100,7 @@ pipelock signing roster build \
   --out /etc/pipelock/roster-YYYYMM-postsunset.json
 ```
 
-For a signer with an ML-DSA partner, add `mldsa=HEX` to its `--include`, and pass `--mldsa-root-key` when the root has one. Leaving out a partner that was there before looks like a downgrade, and a Conductor follower refuses it.
+For a signer with an ML-DSA partner, add `mldsa=HEX` to its `--include`, and pass `--mldsa-root-key` when the root has one. Leaving out a partner that was there before looks like a downgrade, and a Conductor follower refuses it. When replacing a dual roster (rollout, sunset, or compromise response), restart the proxy so revocations take effect; do not rely on config or manifest reloads, and note that the root-rotation restart step below does not replace this requirement.
 
 Verify and distribute. The old key remains in the roster for transparency and so that historical verifications by parties who already have the old public key on file continue to resolve. Live signing operations under the old key now fail.
 

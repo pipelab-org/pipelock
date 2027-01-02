@@ -195,7 +195,7 @@ func (p *Proxy) syncContractWatcher() {
 		return
 	}
 	loader := p.currentContractLoader()
-	if loader == st.loader {
+	if loader == st.loader && (loader == nil || loader.Watching()) {
 		return
 	}
 	if st.stop != nil {
