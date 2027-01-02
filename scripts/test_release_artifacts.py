@@ -1291,10 +1291,10 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertTrue(
             any('git ls-remote "$remote" "refs/tags/v${major}"' in line for line in helper_lines)
         )
-        push_lines = [line for line in helper_lines if line.startswith("git push ")]
+        push_lines = [line for line in helper_lines if line.startswith("git ") and " push " in line]
         self.assertEqual(
             push_lines,
-            ['git push "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"'],
+            ['git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"'],
         )
 
         digest_vars = {
@@ -1603,12 +1603,16 @@ esac
             remote_tag_mismatch=False,
             bad_remote_url=None,
             bad_push_url=None,
+            split_local_remotes=False,
+            follow_tags=False,
             race_update=False,
+            race_during_newest=False,
             expected_oid_arg=None,
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 origin = base / "origin.git"
+                other_bare = base / "other.git"
                 work = base / "work"
                 git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                                GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
@@ -1648,16 +1652,29 @@ esac
                     subprocess.run(["git", "-C", str(work), "tag", "-a", "v3", "-m", "v3", new_commit], check=True, env=git_env, capture_output=True)
                     subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/v3"], check=True, env=git_env, capture_output=True)
                     old_oid = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True).strip()
-                if bad_remote_url:
-                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "origin", bad_remote_url], check=True, env=git_env, capture_output=True)
-                if bad_push_url:
-                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "--push", "origin", bad_push_url], check=True, env=git_env, capture_output=True)
                 competing_oid = ""
-                if race_update:
+                if race_update or race_during_newest:
                     subprocess.run(["git", "-C", str(work), "tag", "-a", "__competing_v3", "-m", "competing", old_commit], check=True, env=git_env, capture_output=True)
                     competing_oid = subprocess.check_output(["git", "-C", str(work), "rev-parse", "refs/tags/__competing_v3"], text=True).strip()
                     subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/__competing_v3:refs/tags/__competing_v3"], check=True, env=git_env, capture_output=True)
                     subprocess.run(["git", "-C", str(work), "tag", "-d", "__competing_v3"], check=True, env=git_env, capture_output=True)
+                if follow_tags:
+                    # R2-2: local annotated tag reachable from HEAD with push.followTags=true must NOT be pushed.
+                    subprocess.run(["git", "-C", str(work), "config", "push.followTags", "true"], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "tag", "-a", "v3.8.0", "-m", "unpublished local tag", old_commit], check=True, env=git_env, capture_output=True)
+
+                # Bind origin to the exact GitHub URL for --repo o/r; the test
+                # fixture's bin/git wrapper redirects network operations only to
+                # the disposable local bare repo so production code has no local-path bypass.
+                subprocess.run(["git", "-C", str(work), "remote", "set-url", "origin", "https://github.com/o/r.git"], check=True, env=git_env, capture_output=True)
+                if split_local_remotes:
+                    subprocess.run(["git", "init", "--bare", str(other_bare)], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "origin", str(origin)], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "--push", "origin", str(other_bare)], check=True, env=git_env, capture_output=True)
+                if bad_remote_url:
+                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "origin", bad_remote_url], check=True, env=git_env, capture_output=True)
+                if bad_push_url:
+                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "--push", "origin", bad_push_url], check=True, env=git_env, capture_output=True)
 
                 case = self._stub_releases(work, listing)
                 shutil.copy2(ROOT / "scripts/release-floating-tag.sh", work / "scripts/release-floating-tag.sh")
@@ -1679,40 +1696,62 @@ esac
                     encoding="utf-8",
                 )
                 (work / "bin").mkdir()
-                (work / "bin/gh").write_text(
-                    "#!/bin/bash\n"
-                    f'case "$*" in\n'
-                    f"  {case}\n"
-                    f'  "api -i repos/o/r/releases/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/release-by-tag.json\' ;;\n'
-                    f'  "api -i repos/o/r/git/ref/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-ref.json\' ;;\n'
-                    f'  "api -i repos/o/r/git/tags/{tag_obj_sha}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-obj.json\' ;;\n'
-                    f'  *) exit 3 ;;\n'
-                    f"esac\n",
+                real_git = shutil.which("git")
+                gh_lines = [
+                    "#!/bin/bash",
+                ]
+                if race_during_newest:
+                    gh_lines.append(
+                        f'if [[ "$*" == *"releases?per_page=100"* ]]; then "{real_git}" -C "{origin}" update-ref refs/tags/v3 "{competing_oid}"; fi'
+                    )
+                gh_lines.extend([
+                    'case "$*" in',
+                    f"  {case}",
+                    f'  "api -i repos/o/r/releases/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/release-by-tag.json\' ;;',
+                    f'  "api -i repos/o/r/git/ref/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-ref.json\' ;;',
+                    f'  "api -i repos/o/r/git/tags/{tag_obj_sha}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-obj.json\' ;;',
+                    '  *) exit 3 ;;',
+                    'esac',
+                ])
+                (work / "bin/gh").write_text("\n".join(gh_lines) + "\n", encoding="utf-8")
+                (work / "bin/gh").chmod(0o755)
+
+                reject_push = bool(reject or already_current or branch_collision or local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or split_local_remotes or expected_oid_arg)
+                (work / "bin/git").write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, subprocess, sys\n"
+                    f"real_git = {real_git!r}\n"
+                    f"origin_path = {str(origin)!r}\n"
+                    f"push_log = {str(work / 'push.args')!r}\n"
+                    f"reject_push = {reject_push!r}\n"
+                    f"race_update = {race_update!r}\n"
+                    f"competing_oid = {competing_oid!r}\n"
+                    "args = sys.argv[1:]\n"
+                    "i = 0\n"
+                    "sub = ''\n"
+                    "while i < len(args):\n"
+                    "    a = args[i]\n"
+                    "    if a in ('-c', '-C', '--git-dir', '--work-tree'):\n"
+                    "        i += 2; continue\n"
+                    "    if a.startswith('-'):\n"
+                    "        i += 1; continue\n"
+                    "    sub = a; break\n"
+                    "if sub == 'push':\n"
+                    "    if reject_push:\n"
+                    "        with open(push_log, 'ab') as fh:\n"
+                    "            for item in args:\n"
+                    "                fh.write(item.encode() + b'\\0')\n"
+                    "        sys.exit(73)\n"
+                    "    if race_update:\n"
+                    "        subprocess.run([real_git, '-C', origin_path, 'update-ref', 'refs/tags/v3', competing_oid], check=True)\n"
+                    "cmd = [real_git]\n"
+                    "if sub in ('ls-remote', 'fetch', 'push'):\n"
+                    "    cmd.extend(['-c', f'url.{origin_path}.insteadOf=https://github.com/o/r.git'])\n"
+                    "cmd.extend(args)\n"
+                    "os.execv(real_git, cmd)\n",
                     encoding="utf-8",
                 )
-                (work / "bin/gh").chmod(0o755)
-                real_git = shutil.which("git")
-                if reject or already_current or branch_collision or local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or expected_oid_arg:
-                    (work / "bin/git").write_text(
-                        "#!/bin/bash\n"
-                        'if [[ "${1:-}" == "push" ]]; then\n'
-                        f'  printf "%s\\0" "$@" >> "{work}/push.args"\n'
-                        "  exit 73\n"
-                        "fi\n"
-                        f'exec "{real_git}" "$@"\n',
-                        encoding="utf-8",
-                    )
-                    (work / "bin/git").chmod(0o755)
-                elif race_update:
-                    (work / "bin/git").write_text(
-                        "#!/bin/bash\n"
-                        'if [[ "${1:-}" == "push" ]]; then\n'
-                        f'  "{real_git}" -C "{origin}" update-ref refs/tags/v3 "{competing_oid}"\n'
-                        "fi\n"
-                        f'exec "{real_git}" "$@"\n',
-                        encoding="utf-8",
-                    )
-                    (work / "bin/git").chmod(0o755)
+                (work / "bin/git").chmod(0o755)
                 env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}",
                            TAG_NAME=tag, GITHUB_REPOSITORY="o/r", GH_TOKEN="x",
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
@@ -1722,19 +1761,31 @@ esac
                 res = subprocess.run(["bash", "-c", run_cmd], cwd=work, env=env, capture_output=True, text=True)
                 if reject:
                     self.assertEqual((work / "push.args").read_bytes().split(b"\0"), [
-                        b"push", b"origin", b"refs/tags/v3", f"--force-with-lease=refs/tags/v3:{old_oid}".encode(), b"",
+                        b"-c", b"push.followTags=false", b"push", b"--no-follow-tags", b"origin", b"refs/tags/v3",
+                        f"--force-with-lease=refs/tags/v3:{old_oid}".encode(), b"",
                     ])
                     self.assertEqual(subprocess.check_output(
                         ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
                     ).strip(), old_oid)
                 if already_current:
                     self.assertFalse((work / "push.args").exists(), "idempotent rerun must not invoke git push")
-                if local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or expected_oid_arg:
+                if local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or split_local_remotes or expected_oid_arg:
                     self.assertFalse((work / "push.args").exists(), "guard failure must not invoke git push")
-                if fresh or reject or branch_collision:
+                if split_local_remotes:
+                    # R2-1: second bare repository must stay completely untouched.
+                    other_refs = subprocess.check_output(["git", "-C", str(other_bare), "for-each-ref"], text=True).strip()
+                    self.assertEqual(other_refs, "")
+                if fresh or reject or branch_collision or follow_tags:
                     obj = subprocess.check_output(["git", "-C", str(work), "cat-file", "tag", "v3"], text=True)
                     self.assertEqual(obj.splitlines()[:2], [f"object {new_commit}", "type commit"])
-                if race_update:
+                if follow_tags:
+                    # R2-2: only refs/tags/v3 may be published; v3.8.0 must NOT exist in origin.
+                    origin_tags = subprocess.check_output(
+                        ["git", "-C", str(origin), "for-each-ref", "--format=%(refname)", "refs/tags"], text=True,
+                    ).splitlines()
+                    self.assertNotIn("refs/tags/v3.8.0", origin_tags)
+                    self.assertIn("refs/tags/v3", origin_tags)
+                if race_update or race_during_newest:
                     self.assertIn("stale info", res.stderr, res.stdout + res.stderr)
                     self.assertEqual(subprocess.check_output(
                         ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
@@ -1748,6 +1799,9 @@ esac
             {"tag_name": "v4.0.0", "draft": False, "prerelease": False},
         ])
         code, got, _, new = run_floating("v3.9.1", draft_newer, fresh=True)
+        self.assertEqual((code, got), (0, new))
+        # R2-2: push.followTags=true must NOT push unrelated local annotated tags alongside v3.
+        code, got, _, new = run_floating("v3.9.1", draft_newer, fresh=True, follow_tags=True)
         self.assertEqual((code, got), (0, new))
         code, got, old, _ = run_floating("v3.9.1", draft_newer, reject=True)
         self.assertEqual((code, got), (73, old))
@@ -1766,6 +1820,10 @@ esac
         code, got, old, _ = run_floating("v3.9.1", draft_newer, race_update=True)
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
+        # R2 adjacent: Concurrent remote update during release-is-newest.sh is also rejected by the pre-snapshotted lease.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, race_during_newest=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
         # F3: Pre-check --expected-oid mismatch fails closed before git push.
         code, got, old, _ = run_floating("v3.9.1", draft_newer, expected_oid_arg="f" * 40)
         self.assertNotEqual(code, 0)
@@ -1781,7 +1839,10 @@ esac
         code, got, old, _ = run_floating("v3.9.1", draft_newer, remote_tag_mismatch=True)
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
-        # F4: Remote fetch or push URL pointing to another GitHub repo fails closed.
+        # F4 / R2-1: Unbound local bare repos (including split fetch/push) or wrong GitHub URLs fail closed.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, split_local_remotes=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
         code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="https://github.com/other/repo.git")
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
@@ -2024,8 +2085,10 @@ esac
 
             default_assets = [{"name": "release.json"}, {"name": "release.json.sig"}]
 
-            def set_state(*, draft=False, include_v310_release=True, assets=None, v3_ref=None, v3_tag_target=None, errors=None):
-                refs = {"v3.10.0": {"type": "tag", "sha": sha_v310_tag}}
+            def set_state(*, draft=False, include_v310_release=True, include_v310_ref=True, assets=None, v3_ref=None, v3_tag_target=None, errors=None):
+                refs = {}
+                if include_v310_ref:
+                    refs["v3.10.0"] = {"type": "tag", "sha": sha_v310_tag}
                 tags = {sha_v310_tag: {"sha": sha_v310_tag, "tag": "v3.10.0", "object": {"type": "commit", "sha": sha_new}}}
                 if v3_ref is not None:
                     refs["v3"] = v3_ref
@@ -2072,10 +2135,16 @@ esac
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("floating_alias: INVALID_TYPE", res.stdout)
 
-            # 4. F5: Empty assets: [] or missing release.json.sig fails closed as INCOMPLETE and writes summary.
-            for bad_assets in ([], [{"name": "release.json"}]):
-                set_state(assets=bad_assets, v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "commit", "sha": sha_new})
-                summary_incomplete = work / f"summary-incomplete-{len(bad_assets)}.md"
+            # 4. F5 / R2-3: Empty assets: [] or missing release.json.sig fails closed as INCOMPLETE and writes summary,
+            # even when the version-tag ref returns 404.
+            for bad_assets, with_ref in (([], True), ([{"name": "release.json"}], True), ([], False)):
+                set_state(
+                    assets=bad_assets,
+                    include_v310_ref=with_ref,
+                    v3_ref={"type": "tag", "sha": sha_v3_old_tag},
+                    v3_tag_target={"type": "commit", "sha": sha_new},
+                )
+                summary_incomplete = work / f"summary-incomplete-{len(bad_assets)}-{int(with_ref)}.md"
                 res = run_script("--check", "v3.10.0", summary=summary_incomplete)
                 self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
                 self.assertIn("release_artifacts: INCOMPLETE", res.stdout)
@@ -2089,13 +2158,14 @@ esac
             self.assertIn("release_artifacts: MISSING", res.stdout)
             self.assertIn("MISSING", summary_missing.read_text(encoding="utf-8"))
 
-            # 6. F5: Draft release reports UNPUBLISHED and writes summary.
-            set_state(draft=True)
-            summary_draft = work / "summary-draft.md"
-            res = run_script("--check", "v3.10.0", summary=summary_draft)
-            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-            self.assertIn("release_artifacts: UNPUBLISHED", res.stdout)
-            self.assertIn("UNPUBLISHED", summary_draft.read_text(encoding="utf-8"))
+            # 6. F5 / R2-3: Draft release reports UNPUBLISHED and writes summary even when version-tag ref returns 404.
+            for with_ref in (True, False):
+                set_state(draft=True, include_v310_ref=with_ref)
+                summary_draft = work / f"summary-draft-{int(with_ref)}.md"
+                res = run_script("--check", "v3.10.0", summary=summary_draft)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("release_artifacts: UNPUBLISHED", res.stdout)
+                self.assertIn("UNPUBLISHED", summary_draft.read_text(encoding="utf-8"))
 
             # 7. F7: HTTP 500 containing "Not Found" fails as an API error (never misclassified as MISSING).
             for endpoint, err_spec in (

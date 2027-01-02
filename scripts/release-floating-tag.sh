@@ -548,45 +548,55 @@ inspect_floating_alias_api() {
 
 verify_remote_matches_repo() {
   require_python3
-  local fetch_urls push_urls
+  local fetch_urls push_urls raw_fetch_urls raw_push_urls
   if ! fetch_urls="$(git remote get-url --all "$remote" 2>/dev/null)" || [ -z "$fetch_urls" ]; then
     die "git remote '${remote}' is not configured"
   fi
-  push_urls="$(git remote get-url --all --push "$remote" 2>/dev/null || printf '%s' "$fetch_urls")"
-  python3 - "$repo" "$remote" "$fetch_urls" "$push_urls" <<'PY'
+  push_urls="$(git remote get-url --all --push "$remote" 2>/dev/null)" || \
+    die "git remote '${remote}' push URL is not configured"
+  raw_fetch_urls="$(git config --get-all "remote.${remote}.url" 2>/dev/null || true)"
+  raw_push_urls="$(git config --get-all "remote.${remote}.pushurl" 2>/dev/null || true)"
+  python3 - "$repo" "$remote" "$fetch_urls" "$push_urls" "$raw_fetch_urls" "$raw_push_urls" <<'PY'
 import re
 import sys
 
-repo, remote, fetch_urls, push_urls = sys.argv[1:5]
+repo, remote, fetch_urls, push_urls, raw_fetch_urls, raw_push_urls = sys.argv[1:7]
 expected = repo.lower()
 
 
-def check_url(label: str, url: str) -> None:
-    if url.startswith(("/", "./", "../", "file://")):
-        return
-    m = re.match(r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", url)
-    if not m:
-        m = re.match(r"^[^@:/]+@([^:]+):(.+)$", url)
-    if not m:
-        sys.stderr.write(f"release-floating-tag: remote '{remote}' {label} URL '{url}' cannot be verified against --repo '{repo}'\n")
-        sys.exit(1)
-    host = m.group(1).lower()
-    path = m.group(2).rstrip("/")
-    if path.endswith(".git"):
-        path = path[:-4]
-    if host != "github.com" or path.lower() != expected:
+def check_urls(label: str, raw: str, *, require_single: bool = False) -> None:
+    urls = [line.strip() for line in raw.splitlines() if line.strip()]
+    if require_single and len(urls) != 1:
         sys.stderr.write(
-            f"release-floating-tag: remote '{remote}' {label} URL '{url}' does not match --repo '{repo}'\n"
+            f"release-floating-tag: remote '{remote}' must have exactly one {label} URL (got {len(urls)})\n"
         )
         sys.exit(1)
+    for url in urls:
+        m = re.match(r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", url)
+        if not m:
+            m = re.match(r"^[^@:/]+@([^:]+):(.+)$", url)
+        if not m:
+            sys.stderr.write(
+                f"release-floating-tag: remote '{remote}' {label} URL '{url}' is not a bound GitHub URL for --repo '{repo}'\n"
+            )
+            sys.exit(1)
+        host = m.group(1).lower()
+        path = m.group(2).rstrip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        if host != "github.com" or path.lower() != expected:
+            sys.stderr.write(
+                f"release-floating-tag: remote '{remote}' {label} URL '{url}' does not match --repo '{repo}'\n"
+            )
+            sys.exit(1)
 
 
-for line in fetch_urls.splitlines():
-    if line.strip():
-        check_url("fetch", line.strip())
-for line in push_urls.splitlines():
-    if line.strip():
-        check_url("push", line.strip())
+check_urls("fetch", fetch_urls, require_single=True)
+check_urls("push", push_urls, require_single=True)
+if raw_fetch_urls.strip():
+    check_urls("configured fetch", raw_fetch_urls, require_single=True)
+if raw_push_urls.strip():
+    check_urls("configured push", raw_push_urls, require_single=True)
 PY
 }
 
@@ -693,8 +703,6 @@ run_check() {
     return 1
   fi
 
-  resolve_tag_commit_api
-
   if [ "$RELEASE_DRAFT" != "false" ]; then
     echo "release_artifacts: UNPUBLISHED (${tag}, release_id=${RELEASE_ID}, draft=${RELEASE_DRAFT})"
     write_summary "UNPUBLISHED (\`draft=true\`, release_id=${RELEASE_ID})" "BLOCKED (release is not public)" "Finish publishing \`${tag}\` through the Release workflow before moving floating pointers."
@@ -707,6 +715,8 @@ run_check() {
     write_summary "INCOMPLETE (release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, signed_manifest=\`${RELEASE_HAS_SIGNED_MANIFEST}\`)" "BLOCKED (release artifacts incomplete)" "Inspect attached release assets for \`${tag}\` before advancing floating pointers."
     return 1
   fi
+
+  resolve_tag_commit_api
 
   echo "release_artifacts: PUBLIC (${tag}, release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, commit=${TARGET_COMMIT})"
 
@@ -766,6 +776,18 @@ run_apply() {
   [ "$RELEASE_ASSET_COUNT" -gt 0 ] && [ "$RELEASE_HAS_SIGNED_MANIFEST" = "true" ] || \
     die "refusing to move v${major}: GitHub Release ${tag} has incomplete assets (assets=${RELEASE_ASSET_COUNT}, signed_manifest=${RELEASE_HAS_SIGNED_MANIFEST})"
 
+  verify_remote_matches_repo
+  resolve_tag_commit_api
+  verify_remote_target_tag
+  # Snapshot the remote floating alias BEFORE checking release-is-newest.sh so
+  # any competing update that lands during the newest-release check causes the
+  # server-side --force-with-lease push to abort atomically.
+  inspect_floating_alias_git
+
+  if [ -n "$expected_oid" ] && [ "$ALIAS_REF_OID" != "$expected_oid" ]; then
+    die "refusing to move v${major}: remote OID '${ALIAS_REF_OID:-missing}' does not match --expected-oid '${expected_oid}'"
+  fi
+
   local newest
   newest="$(GITHUB_REPOSITORY="$repo" "$SCRIPT_DIR/release-is-newest.sh" "$tag" --same-major)"
   if [ "$newest" != "true" ]; then
@@ -773,14 +795,6 @@ run_apply() {
     return 0
   fi
 
-  verify_remote_matches_repo
-  resolve_tag_commit_api
-  verify_remote_target_tag
-  inspect_floating_alias_git
-
-  if [ -n "$expected_oid" ] && [ "$ALIAS_REF_OID" != "$expected_oid" ]; then
-    die "refusing to move v${major}: remote OID '${ALIAS_REF_OID:-missing}' does not match --expected-oid '${expected_oid}'"
-  fi
   if [ "$ALIAS_STATE" = "CURRENT" ]; then
     echo "Floating tag v${major} already points to ${tag} (${TARGET_COMMIT}); no change needed."
     return 0
@@ -798,7 +812,9 @@ run_apply() {
   else
     git tag -fa "v${major}" "$TARGET_COMMIT" -m "Update v${major} to ${tag}"
   fi
-  git push "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"
+  # Disable tag following explicitly so a caller's push.followTags=true cannot
+  # publish unrelated local annotated tags alongside refs/tags/v<major>.
+  git -c push.followTags=false push --no-follow-tags "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"
   echo "Moved floating tag v${major} to ${tag} (${TARGET_COMMIT})"
 }
 
