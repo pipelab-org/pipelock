@@ -1277,22 +1277,24 @@ class TestReleaseArtifacts(unittest.TestCase):
         floating_lines = self._executable_lines(floating_steps[0])
         self.assertEqual(
             floating_lines,
-            ['scripts/release-floating-tag.sh --apply --transport git --repo "$GITHUB_REPOSITORY" "$TAG_NAME"'],
+            ['scripts/release-floating-tag.sh --apply --repo "$GITHUB_REPOSITORY" "$TAG_NAME"'],
         )
         helper_lines = self._executable_lines(
             (ROOT / "scripts/release-floating-tag.sh").read_text(encoding="utf-8")
         )
         self.assertFalse(any("git tag --list" in line for line in helper_lines))
+        self.assertFalse(any("--transport" in line for line in helper_lines))
+        self.assertFalse(any("git/refs/tags/v" in line for line in helper_lines))
         self.assertTrue(
             any('release-is-newest.sh" "$tag" --same-major' in line for line in helper_lines)
         )
         self.assertTrue(
-            any('git ls-remote origin "refs/tags/v${major}"' in line for line in helper_lines)
+            any('git ls-remote "$remote" "refs/tags/v${major}"' in line for line in helper_lines)
         )
         push_lines = [line for line in helper_lines if line.startswith("git push ")]
         self.assertEqual(
             push_lines,
-            ['git push origin "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"'],
+            ['git push "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"'],
         )
 
         digest_vars = {
@@ -1587,7 +1589,23 @@ esac
         self.assertEqual((step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
         script = step["run"]
 
-        def run_floating(tag, listing, *, fresh=False, reject=False, draft_target=False, already_current=False):
+        def run_floating(
+            tag,
+            listing,
+            *,
+            fresh=False,
+            reject=False,
+            draft_target=False,
+            empty_assets=False,
+            already_current=False,
+            branch_collision=False,
+            local_tag_mismatch=False,
+            remote_tag_mismatch=False,
+            bad_remote_url=None,
+            bad_push_url=None,
+            race_update=False,
+            expected_oid_arg=None,
+        ):
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 origin = base / "origin.git"
@@ -1605,6 +1623,7 @@ esac
                 subprocess.run(["git", "-C", str(work), "commit", "-m", "old"], check=True, env=git_env, capture_output=True)
                 subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:refs/heads/release-fixture"], check=True, env=git_env, capture_output=True)
                 old_commit = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+                old_oid = ""
                 if not fresh and not already_current:
                     subprocess.run(["git", "-C", str(work), "tag", "-a", "v3", "-m", "v3", old_commit], check=True, env=git_env, capture_output=True)
                     subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/v3"], check=True, env=git_env, capture_output=True)
@@ -1614,32 +1633,66 @@ esac
                 subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:refs/heads/release-fixture"], check=True, env=git_env, capture_output=True)
                 new_commit = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
                 subprocess.run(["git", "-C", str(work), "tag", "-a", tag, "-m", tag, new_commit], check=True, env=git_env, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "push", "origin", f"refs/tags/{tag}"], check=True, env=git_env, capture_output=True)
+                tag_obj_sha = subprocess.check_output(["git", "-C", str(origin), "rev-parse", f"refs/tags/{tag}"], text=True).strip()
+                if branch_collision:
+                    subprocess.run(["git", "-C", str(work), "tag", "-d", tag], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "branch", tag, old_commit], check=True, env=git_env, capture_output=True)
+                if local_tag_mismatch:
+                    subprocess.run(["git", "-C", str(work), "tag", "-fa", tag, "-m", "wrong", old_commit], check=True, env=git_env, capture_output=True)
+                if remote_tag_mismatch:
+                    subprocess.run(["git", "-C", str(work), "tag", "-fa", "__other_tag", "-m", "wrong", old_commit], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "push", "--force", "origin", f"refs/tags/__other_tag:refs/tags/{tag}"], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "tag", "-d", "__other_tag"], check=True, env=git_env, capture_output=True)
                 if already_current:
                     subprocess.run(["git", "-C", str(work), "tag", "-a", "v3", "-m", "v3", new_commit], check=True, env=git_env, capture_output=True)
                     subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/v3"], check=True, env=git_env, capture_output=True)
                     old_oid = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True).strip()
+                if bad_remote_url:
+                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "origin", bad_remote_url], check=True, env=git_env, capture_output=True)
+                if bad_push_url:
+                    subprocess.run(["git", "-C", str(work), "remote", "set-url", "--push", "origin", bad_push_url], check=True, env=git_env, capture_output=True)
+                competing_oid = ""
+                if race_update:
+                    subprocess.run(["git", "-C", str(work), "tag", "-a", "__competing_v3", "-m", "competing", old_commit], check=True, env=git_env, capture_output=True)
+                    competing_oid = subprocess.check_output(["git", "-C", str(work), "rev-parse", "refs/tags/__competing_v3"], text=True).strip()
+                    subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/__competing_v3:refs/tags/__competing_v3"], check=True, env=git_env, capture_output=True)
+                    subprocess.run(["git", "-C", str(work), "tag", "-d", "__competing_v3"], check=True, env=git_env, capture_output=True)
+
                 case = self._stub_releases(work, listing)
                 shutil.copy2(ROOT / "scripts/release-floating-tag.sh", work / "scripts/release-floating-tag.sh")
+                assets = [] if empty_assets else [{"name": "release.json"}, {"name": "release.json.sig"}]
                 rel_payload = json.dumps({
                     "id": 99,
                     "tag_name": tag,
                     "draft": draft_target,
                     "prerelease": "-" in tag,
+                    "assets": assets,
                 })
                 (work / "release-by-tag.json").write_text(rel_payload, encoding="utf-8")
+                (work / "tag-ref.json").write_text(
+                    json.dumps({"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": tag_obj_sha}}),
+                    encoding="utf-8",
+                )
+                (work / "tag-obj.json").write_text(
+                    json.dumps({"sha": tag_obj_sha, "tag": tag, "object": {"type": "commit", "sha": new_commit}}),
+                    encoding="utf-8",
+                )
                 (work / "bin").mkdir()
                 (work / "bin/gh").write_text(
                     "#!/bin/bash\n"
                     f'case "$*" in\n'
                     f"  {case}\n"
-                    f'  "api repos/o/r/releases/tags/{tag}") cat \'{work}/release-by-tag.json\' ;;\n'
+                    f'  "api -i repos/o/r/releases/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/release-by-tag.json\' ;;\n'
+                    f'  "api -i repos/o/r/git/ref/tags/{tag}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-ref.json\' ;;\n'
+                    f'  "api -i repos/o/r/git/tags/{tag_obj_sha}") printf "HTTP/2.0 200 OK\\r\\n\\r\\n"; cat \'{work}/tag-obj.json\' ;;\n'
                     f'  *) exit 3 ;;\n'
                     f"esac\n",
                     encoding="utf-8",
                 )
                 (work / "bin/gh").chmod(0o755)
                 real_git = shutil.which("git")
-                if reject or already_current:
+                if reject or already_current or branch_collision or local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or expected_oid_arg:
                     (work / "bin/git").write_text(
                         "#!/bin/bash\n"
                         'if [[ "${1:-}" == "push" ]]; then\n'
@@ -1650,10 +1703,23 @@ esac
                         encoding="utf-8",
                     )
                     (work / "bin/git").chmod(0o755)
+                elif race_update:
+                    (work / "bin/git").write_text(
+                        "#!/bin/bash\n"
+                        'if [[ "${1:-}" == "push" ]]; then\n'
+                        f'  "{real_git}" -C "{origin}" update-ref refs/tags/v3 "{competing_oid}"\n'
+                        "fi\n"
+                        f'exec "{real_git}" "$@"\n',
+                        encoding="utf-8",
+                    )
+                    (work / "bin/git").chmod(0o755)
                 env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}",
                            TAG_NAME=tag, GITHUB_REPOSITORY="o/r", GH_TOKEN="x",
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
-                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                run_cmd = script
+                if expected_oid_arg is not None:
+                    run_cmd = f'scripts/release-floating-tag.sh --apply --repo "$GITHUB_REPOSITORY" --expected-oid "{expected_oid_arg}" "$TAG_NAME"'
+                res = subprocess.run(["bash", "-c", run_cmd], cwd=work, env=env, capture_output=True, text=True)
                 if reject:
                     self.assertEqual((work / "push.args").read_bytes().split(b"\0"), [
                         b"push", b"origin", b"refs/tags/v3", f"--force-with-lease=refs/tags/v3:{old_oid}".encode(), b"",
@@ -1663,9 +1729,16 @@ esac
                     ).strip(), old_oid)
                 if already_current:
                     self.assertFalse((work / "push.args").exists(), "idempotent rerun must not invoke git push")
-                if fresh or reject:
+                if local_tag_mismatch or remote_tag_mismatch or bad_remote_url or bad_push_url or expected_oid_arg:
+                    self.assertFalse((work / "push.args").exists(), "guard failure must not invoke git push")
+                if fresh or reject or branch_collision:
                     obj = subprocess.check_output(["git", "-C", str(work), "cat-file", "tag", "v3"], text=True)
                     self.assertEqual(obj.splitlines()[:2], [f"object {new_commit}", "type commit"])
+                if race_update:
+                    self.assertIn("stale info", res.stderr, res.stdout + res.stderr)
+                    self.assertEqual(subprocess.check_output(
+                        ["git", "-C", str(origin), "rev-parse", "refs/tags/v3"], text=True,
+                    ).strip(), competing_oid)
                 v3_commit = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3^{}"], text=True).strip()
                 return res.returncode, v3_commit, old_commit, new_commit
 
@@ -1685,8 +1758,37 @@ esac
         code, got, old, _ = run_floating("v3.9.1", draft_newer, draft_target=True)
         self.assertNotEqual(code, 0)
         self.assertEqual(got, old)
-        # Hosted preflight also performs the real replacement. Local Git policies
-        # may forbid moving an existing tag even in a disposable bare repository.
+        # Incomplete release assets (assets: []): refuses to move v3 even if public.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, empty_assets=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # F3: Concurrent remote update before git push is atomically rejected by --force-with-lease.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, race_update=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # F3: Pre-check --expected-oid mismatch fails closed before git push.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, expected_oid_arg="f" * 40)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # F4: Local branch with the same name as the release tag cannot hijack v3.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, branch_collision=True)
+        self.assertEqual((code, got), (73, old))
+        # F4: Local tag pointing at a different commit than remote/API fails closed.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, local_tag_mismatch=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # F4: Remote tag pointing at a different commit than GitHub API fails closed.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, remote_tag_mismatch=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # F4: Remote fetch or push URL pointing to another GitHub repo fails closed.
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_remote_url="https://github.com/other/repo.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        code, got, old, _ = run_floating("v3.9.1", draft_newer, bad_push_url="git@github.com:other/repo.git")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
+        # Real replacement against bare origin succeeds atomically when lease matches.
         if os.environ.get("GITHUB_ACTIONS") == "true":
             code, got, _, new = run_floating("v3.9.1", draft_newer)
             self.assertEqual((code, got), (0, new))
@@ -1779,11 +1881,11 @@ esac
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn(".github/workflows/reusable-scan.yml", res.stderr)
 
-            # 6. Older patch when a newer stable tag already exists skips cleanly.
+            # 6. F1: An unpublished local tag (v3.12.0) must NOT skip preflight for off-main v3.11.0.
             git_run(repo_dir, "tag", "v3.12.0", main_base)
             res = preflight("v3.11.0")
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("older than v3.12.0", res.stdout)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn(".github/workflows/reusable-scan.yml", res.stderr)
             git_run(repo_dir, "tag", "-d", "v3.12.0")
 
             # 7. Rename out of .github/workflows/ still fails closed.
@@ -1794,14 +1896,44 @@ esac
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn(".github/workflows/reusable-scan.yml", res.stderr)
 
-            # 8. Unresolvable explicit --base-ref fails closed.
+            # 8. F2: Non-ASCII workflow path on detached HEAD still fails closed (NUL-delimited Git paths).
+            git_run(repo_dir, "checkout", "--detach", main_base)
+            (repo_dir / ".github/workflows/café.yml").write_text("name: cafe\n", encoding="utf-8")
+            git_run(repo_dir, "add", ".github/workflows/café.yml")
+            git_run(repo_dir, "commit", "-qm", "add non-ascii workflow")
+            res = preflight("v3.11.0")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn(".github/workflows/café.yml", res.stderr)
+
+            # 9. F6: Clean merge of main (which added a workflow) into a code-only off-main branch passes.
+            git_run(repo_dir, "checkout", "-q", "main")
+            (repo_dir / ".github/workflows/ci-added.yml").write_text("name: ci-added\n", encoding="utf-8")
+            git_run(repo_dir, "add", ".github/workflows/ci-added.yml")
+            git_run(repo_dir, "commit", "-qm", "main adds workflow")
+            git_run(repo_dir, "checkout", "-qb", "private-merge-clean", "private-clean")
+            git_run(repo_dir, "merge", "-q", "--no-edit", "main")
+            res = preflight("v3.11.0")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("do not modify .github/workflows/*", res.stdout)
+
+            # 10. F6: Evil merge modifying a workflow relative to main fails closed.
+            git_run(repo_dir, "checkout", "-qb", "private-merge-evil", "private-clean")
+            git_run(repo_dir, "merge", "-q", "--no-commit", "main")
+            (repo_dir / ".github/workflows/ci-added.yml").write_text("name: tampered\n", encoding="utf-8")
+            git_run(repo_dir, "add", ".github/workflows/ci-added.yml")
+            git_run(repo_dir, "commit", "-qm", "evil merge edits workflow")
+            res = preflight("v3.11.0")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn(".github/workflows/ci-added.yml", res.stderr)
+
+            # 11. Unresolvable explicit --base-ref fails closed.
             res = preflight("v3.11.0", "--base-ref", "refs/remotes/origin/missing")
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("does not resolve to a commit", res.stderr)
 
     @unittest.skipIf(os.name == "nt", "release-floating-tag.sh requires bash")
-    def test_floating_tag_post_publish_check_and_api_reconciliation(self) -> None:
-        """Post-publish --check separates artifact availability from alias state; --apply --transport api is idempotent and fail-closed."""
+    def test_floating_tag_post_publish_check_contract(self) -> None:
+        """Post-publish --check verifies exact assets, HTTP status codes, and remote dereferenced commit parity."""
         import shutil
         import tempfile
 
@@ -1814,7 +1946,6 @@ esac
         sha_new = "2" * 40
         sha_v3_old_tag = "a" * 40
         sha_v310_tag = "b" * 40
-        sha_created_tag = "c" * 40
 
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -1824,76 +1955,62 @@ esac
             shutil.copy2(ROOT / "scripts/release-is-newest.sh", work / "scripts/release-is-newest.sh")
 
             state_file = work / "api_state.json"
-            writes_file = work / "api_writes.log"
             gh_stub = work / "bin/gh"
             gh_stub.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, pathlib, sys\n"
                 f"state_path = pathlib.Path({str(state_file)!r})\n"
-                f"writes_path = pathlib.Path({str(writes_file)!r})\n"
                 "state = json.loads(state_path.read_text())\n"
                 "args = sys.argv[1:]\n"
                 "assert args and args[0] == 'api', args\n"
                 "args = args[1:]\n"
-                "method = 'GET'\n"
-                "fields = {}\n"
-                "jq_expr = None\n"
+                "include_headers = False\n"
                 "endpoint = None\n"
                 "i = 0\n"
                 "while i < len(args):\n"
                 "    a = args[i]\n"
-                "    if a in ('-X', '--method'):\n"
-                "        method = args[i+1]; i += 2\n"
-                "    elif a in ('-f', '-F'):\n"
-                "        k, v = args[i+1].split('=', 1); fields[k] = v; i += 2\n"
-                "    elif a == '--jq':\n"
-                "        jq_expr = args[i+1]; i += 2\n"
+                "    if a == '-i':\n"
+                "        include_headers = True; i += 1\n"
                 "    elif a == '--paginate':\n"
                 "        i += 1\n"
                 "    else:\n"
                 "        endpoint = a; i += 1\n"
-                "def emit(obj):\n"
-                "    if jq_expr == '.sha':\n"
-                "        print(obj['sha'])\n"
-                "    else:\n"
-                "        print(json.dumps(obj))\n"
-                "if method == 'GET' and endpoint == 'repos/o/r/releases?per_page=100':\n"
+                "def emit(obj, status=200, reason='OK'):\n"
+                "    if include_headers:\n"
+                "        sys.stdout.write(f'HTTP/2.0 {status} {reason}\\r\\nContent-Type: application/json\\r\\n\\r\\n')\n"
+                "    print(json.dumps(obj))\n"
+                "errors = state.get('errors', {})\n"
+                "if endpoint in errors:\n"
+                "    err = errors[endpoint]\n"
+                "    if include_headers and err.get('headers'):\n"
+                "        sys.stdout.write(err['headers'])\n"
+                "    sys.stderr.write(err['stderr'])\n"
+                "    sys.exit(1)\n"
+                "if endpoint == 'repos/o/r/releases?per_page=100':\n"
                 "    emit(state['releases']); sys.exit(0)\n"
-                "if method == 'GET' and endpoint.startswith('repos/o/r/releases/tags/'):\n"
+                "if endpoint.startswith('repos/o/r/releases/tags/'):\n"
                 "    t = endpoint.rsplit('/', 1)[-1]\n"
                 "    for r in state['releases']:\n"
                 "        if r['tag_name'] == t:\n"
                 "            emit(r); sys.exit(0)\n"
-                "    sys.stderr.write('HTTP 404 Not Found\\n'); sys.exit(1)\n"
-                "if method == 'GET' and endpoint.startswith('repos/o/r/git/ref/tags/'):\n"
+                "    if include_headers:\n"
+                "        sys.stdout.write('HTTP/2.0 404 Not Found\\r\\n\\r\\n{\"message\":\"Not Found\",\"status\":\"404\"}\\n')\n"
+                "    sys.stderr.write('gh: Not Found (HTTP 404)\\n'); sys.exit(1)\n"
+                "if endpoint.startswith('repos/o/r/git/ref/tags/'):\n"
                 "    t = endpoint.rsplit('/', 1)[-1]\n"
                 "    if t in state['refs']:\n"
                 "        emit({'ref': f'refs/tags/{t}', 'object': state['refs'][t]}); sys.exit(0)\n"
-                "    sys.stderr.write('HTTP 404 Not Found\\n'); sys.exit(1)\n"
-                "if method == 'GET' and endpoint.startswith('repos/o/r/git/tags/'):\n"
+                "    if include_headers:\n"
+                "        sys.stdout.write('HTTP/2.0 404 Not Found\\r\\n\\r\\n{\"message\":\"Not Found\",\"status\":\"404\"}\\n')\n"
+                "    sys.stderr.write('gh: Not Found (HTTP 404)\\n'); sys.exit(1)\n"
+                "if endpoint.startswith('repos/o/r/git/tags/'):\n"
                 "    s = endpoint.rsplit('/', 1)[-1]\n"
                 "    if s in state['tags']:\n"
                 "        emit(state['tags'][s]); sys.exit(0)\n"
-                "    sys.stderr.write('HTTP 404 Not Found\\n'); sys.exit(1)\n"
-                "if method == 'POST' and endpoint == 'repos/o/r/git/tags':\n"
-                "    writes_path.open('a').write(f'POST {endpoint} {json.dumps(fields, sort_keys=True)}\\n')\n"
-                f"    new_sha = {sha_created_tag!r}\n"
-                "    state['tags'][new_sha] = {'sha': new_sha, 'tag': fields['tag'], 'object': {'type': fields['type'], 'sha': fields['object']}}\n"
-                "    state_path.write_text(json.dumps(state))\n"
-                "    emit({'sha': new_sha}); sys.exit(0)\n"
-                "if method == 'PATCH' and endpoint.startswith('repos/o/r/git/refs/tags/'):\n"
-                "    writes_path.open('a').write(f'PATCH {endpoint} {json.dumps(fields, sort_keys=True)}\\n')\n"
-                "    t = endpoint.rsplit('/', 1)[-1]\n"
-                "    state['refs'][t] = {'type': 'tag', 'sha': fields['sha']}\n"
-                "    state_path.write_text(json.dumps(state))\n"
-                "    emit({'ref': f'refs/tags/{t}', 'object': state['refs'][t]}); sys.exit(0)\n"
-                "if method == 'POST' and endpoint == 'repos/o/r/git/refs':\n"
-                "    writes_path.open('a').write(f'POST {endpoint} {json.dumps(fields, sort_keys=True)}\\n')\n"
-                "    t = fields['ref'].removeprefix('refs/tags/')\n"
-                "    state['refs'][t] = {'type': 'tag', 'sha': fields['sha']}\n"
-                "    state_path.write_text(json.dumps(state))\n"
-                "    emit({'ref': fields['ref'], 'object': state['refs'][t]}); sys.exit(0)\n"
-                "sys.stderr.write(f'unhandled {method} {endpoint}\\n'); sys.exit(3)\n",
+                "    if include_headers:\n"
+                "        sys.stdout.write('HTTP/2.0 404 Not Found\\r\\n\\r\\n{\"message\":\"Not Found\",\"status\":\"404\"}\\n')\n"
+                "    sys.stderr.write('gh: Not Found (HTTP 404)\\n'); sys.exit(1)\n"
+                "sys.stderr.write(f'unhandled {endpoint}\\n'); sys.exit(3)\n",
                 encoding="utf-8",
             )
             gh_stub.chmod(0o755)
@@ -1905,34 +2022,43 @@ esac
                     cmd = ["bash", str(work / "scripts/release-floating-tag.sh"), args[0], "--summary-file", str(summary), *args[1:]]
                 return subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, check=False)
 
-            def set_state(*, draft=False, v3_ref=None, v3_tag_target=None):
+            default_assets = [{"name": "release.json"}, {"name": "release.json.sig"}]
+
+            def set_state(*, draft=False, include_v310_release=True, assets=None, v3_ref=None, v3_tag_target=None, errors=None):
                 refs = {"v3.10.0": {"type": "tag", "sha": sha_v310_tag}}
                 tags = {sha_v310_tag: {"sha": sha_v310_tag, "tag": "v3.10.0", "object": {"type": "commit", "sha": sha_new}}}
                 if v3_ref is not None:
                     refs["v3"] = v3_ref
                 if v3_tag_target is not None:
                     tags[v3_ref["sha"]] = {"sha": v3_ref["sha"], "tag": "v3", "object": v3_tag_target}
+                releases = [{"id": 10, "tag_name": "v3.9.0", "draft": False, "prerelease": False, "assets": default_assets}]
+                if include_v310_release:
+                    releases.append({
+                        "id": 11,
+                        "tag_name": "v3.10.0",
+                        "draft": draft,
+                        "prerelease": False,
+                        "assets": default_assets if assets is None else assets,
+                    })
                 state_file.write_text(json.dumps({
-                    "releases": [
-                        {"id": 10, "tag_name": "v3.9.0", "draft": False, "prerelease": False},
-                        {"id": 11, "tag_name": "v3.10.0", "draft": draft, "prerelease": False},
-                    ],
+                    "releases": releases,
                     "refs": refs,
                     "tags": tags,
+                    "errors": errors or {},
                 }))
-                writes_file.unlink(missing_ok=True)
 
             # 1. Public release + stale v3 -> --check fails visibly and distinguishes public artifacts from stale alias.
             set_state(v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "commit", "sha": sha_old})
             summary_stale = work / "summary-stale.md"
             res = run_script("--check", "--homebrew-outcome", "success", "--floating-outcome", "failure", "v3.10.0", summary=summary_stale)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-            self.assertIn(f"release_artifacts: PUBLIC (v3.10.0, release_id=11, commit={sha_new})", res.stdout)
+            self.assertIn(f"release_artifacts: PUBLIC (v3.10.0, release_id=11, assets=2, commit={sha_new})", res.stdout)
             self.assertIn("floating_alias: STALE", res.stdout)
             summary_text = summary_stale.read_text(encoding="utf-8")
             self.assertIn("PUBLIC", summary_text)
             self.assertIn("**STALE**", summary_text)
-            self.assertIn("--apply --transport api", summary_text)
+            self.assertIn("--apply --repo o/r v3.10.0", summary_text)
+            self.assertNotIn("--transport api", summary_text)
 
             # 2. Nested tag-to-tag v3 -> --check fails visibly as NESTED.
             set_state(v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "tag", "sha": sha_v310_tag})
@@ -1946,48 +2072,50 @@ esac
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("floating_alias: INVALID_TYPE", res.stdout)
 
-            # 4. --apply --transport api refuses --expected-oid mismatch with zero writes.
-            set_state(v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "commit", "sha": sha_old})
-            res = run_script("--apply", "--transport", "api", "--expected-oid", "f" * 40, "v3.10.0")
-            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-            self.assertFalse(writes_file.exists())
+            # 4. F5: Empty assets: [] or missing release.json.sig fails closed as INCOMPLETE and writes summary.
+            for bad_assets in ([], [{"name": "release.json"}]):
+                set_state(assets=bad_assets, v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "commit", "sha": sha_new})
+                summary_incomplete = work / f"summary-incomplete-{len(bad_assets)}.md"
+                res = run_script("--check", "v3.10.0", summary=summary_incomplete)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("release_artifacts: INCOMPLETE", res.stdout)
+                self.assertIn("INCOMPLETE", summary_incomplete.read_text(encoding="utf-8"))
 
-            # 5. --apply --transport api refuses draft release with zero writes.
-            set_state(draft=True, v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "commit", "sha": sha_old})
-            res = run_script("--apply", "--transport", "api", "v3.10.0")
+            # 5. F5: Release HTTP 404 reports MISSING and writes summary before exiting 1.
+            set_state(include_v310_release=False)
+            summary_missing = work / "summary-missing.md"
+            res = run_script("--check", "v3.10.0", summary=summary_missing)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-            self.assertFalse(writes_file.exists())
+            self.assertIn("release_artifacts: MISSING", res.stdout)
+            self.assertIn("MISSING", summary_missing.read_text(encoding="utf-8"))
 
-            # 6. --apply --transport api updates stale v3, preserves immutable v3.10.0, and passes --check.
-            set_state(v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "commit", "sha": sha_old})
-            res = run_script("--apply", "--transport", "api", "--expected-oid", sha_v3_old_tag, "v3.10.0")
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            writes = writes_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(writes), 2, writes)
-            self.assertIn("POST repos/o/r/git/tags", writes[0])
-            self.assertIn('"type": "commit"', writes[0])
-            self.assertIn(f'"object": "{sha_new}"', writes[0])
-            self.assertIn("PATCH repos/o/r/git/refs/tags/v3", writes[1])
-            state_after = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(state_after["refs"]["v3.10.0"]["sha"], sha_v310_tag)
+            # 6. F5: Draft release reports UNPUBLISHED and writes summary.
+            set_state(draft=True)
+            summary_draft = work / "summary-draft.md"
+            res = run_script("--check", "v3.10.0", summary=summary_draft)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("release_artifacts: UNPUBLISHED", res.stdout)
+            self.assertIn("UNPUBLISHED", summary_draft.read_text(encoding="utf-8"))
+
+            # 7. F7: HTTP 500 containing "Not Found" fails as an API error (never misclassified as MISSING).
+            for endpoint, err_spec in (
+                ("repos/o/r/git/ref/tags/v3", {"stderr": "gh: upstream Not Found (HTTP 500)\n"}),
+                ("repos/o/r/git/ref/tags/v3", {"headers": "HTTP/2.0 500 Internal Server Error\r\n\r\n{\"message\":\"Not Found\"}\n", "stderr": "gh: Not Found (HTTP 500)\n"}),
+                ("repos/o/r/releases/tags/v3.10.0", {"stderr": "gh: upstream Not Found (HTTP 500)\n"}),
+            ):
+                set_state(errors={endpoint: err_spec})
+                res = run_script("--check", "v3.10.0")
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertNotIn("MISSING", res.stdout)
+                self.assertIn("HTTP 500", res.stderr)
+
+            # 8. Public complete release + flat annotated v3 pointing to sha_new -> exits 0 (CURRENT).
+            set_state(v3_ref={"type": "tag", "sha": sha_v3_old_tag}, v3_tag_target={"type": "commit", "sha": sha_new})
             summary_ok = work / "summary-ok.md"
             res = run_script("--check", "v3.10.0", summary=summary_ok)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn(f"floating_alias: CURRENT (refs/tags/v3 -> {sha_new}", res.stdout)
-
-            # 7. Second --apply --transport api run is a true idempotent no-op (zero API writes).
-            writes_file.unlink(missing_ok=True)
-            res = run_script("--apply", "--transport", "api", "v3.10.0")
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("no change needed", res.stdout)
-            self.assertFalse(writes_file.exists())
-
-            # 8. First-time creation (missing v3 -> POST repos/o/r/git/refs).
-            set_state(v3_ref=None)
-            res = run_script("--apply", "--transport", "api", "v3.10.0")
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            writes = writes_file.read_text(encoding="utf-8").splitlines()
-            self.assertIn("POST repos/o/r/git/refs", writes[1])
+            self.assertIn("CURRENT", summary_ok.read_text(encoding="utf-8"))
 
     def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
         """Review R19-F1/F2: run the real publish fragment against a stub gh."""

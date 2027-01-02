@@ -9,20 +9,22 @@
 #   scripts/release-floating-tag.sh --preflight TAG [--base-ref REF]
 #   scripts/release-floating-tag.sh --check TAG [--repo OWNER/REPO]
 #       [--summary-file PATH] [--homebrew-outcome STATE] [--floating-outcome STATE]
-#   scripts/release-floating-tag.sh --apply TAG [--transport git|api]
-#       [--repo OWNER/REPO] [--expected-oid OID]
+#   scripts/release-floating-tag.sh --apply TAG [--repo OWNER/REPO]
+#       [--remote NAME] [--expected-oid OID]
 #
 # Design boundaries:
 # - Never modifies the immutable signed release tag (TAG).
 # - Only advances a floating major tag (refs/tags/v<major>) for exact stable
-#   product tags (vX.Y.Z) whose GitHub Release is public (not draft/prerelease)
-#   and newest in that major line (via scripts/release-is-newest.sh).
+#   product tags (vX.Y.Z) whose GitHub Release is public (not draft/prerelease),
+#   carries signed release manifest assets (release.json + release.json.sig),
+#   and is newest in that major line (via scripts/release-is-newest.sh).
 # - Exact commit-target check: --check verifies the remote annotated tag
 #   dereferences directly to TAG^{commit}, because both old and new @v<major>
 #   Action wrappers default the downloaded CLI to GitHub latest.
-# - Official GitHub APIs only: --transport api uses GitHub's Git Data API with
-#   the caller's normal authorized credentials and enforces the same server-side
-#   workflows permissions and rulesets as git push (never a permission bypass).
+# - Single atomic write path: --apply always binds TAG^{commit} across the
+#   GitHub API, the target Git remote's refs/tags/TAG, and any local
+#   refs/tags/TAG, then updates refs/tags/v<major> using Git's server-enforced
+#   `--force-with-lease` CAS (never a non-atomic REST force-PATCH).
 # - Idempotent: if refs/tags/v<major> already exists as a flat annotated tag
 #   pointing directly to TAG^{commit}, --apply exits 0 without pushing or writing.
 # - Bash 3.2 compatible (runs locally on stock macOS Bash as well as Linux CI).
@@ -36,12 +38,42 @@ RELEASE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0
 HEX40_RE='^[0-9a-f]{40}$'
 REPO_RE='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
 
+CLEANUP_FILES=""
+CLEANUP_REFS=""
+
+cleanup() {
+  local item
+  if [ -n "$CLEANUP_FILES" ]; then
+    while IFS= read -r item; do
+      [ -n "$item" ] && rm -f "$item" >/dev/null 2>&1 || true
+    done <<EOF
+$CLEANUP_FILES
+EOF
+  fi
+  if [ -n "$CLEANUP_REFS" ]; then
+    while IFS= read -r item; do
+      [ -n "$item" ] && git update-ref -d "$item" >/dev/null 2>&1 || true
+    done <<EOF
+$CLEANUP_REFS
+EOF
+  fi
+}
+trap cleanup EXIT
+
+register_temp_file() {
+  CLEANUP_FILES="${CLEANUP_FILES}${CLEANUP_FILES:+$'\n'}$1"
+}
+
+register_temp_ref() {
+  CLEANUP_REFS="${CLEANUP_REFS}${CLEANUP_REFS:+$'\n'}$1"
+}
+
 usage() {
   cat >&2 <<'EOF'
 usage:
   release-floating-tag.sh --preflight TAG [--base-ref REF]
   release-floating-tag.sh --check TAG [--repo OWNER/REPO] [--summary-file PATH] [--homebrew-outcome STATE] [--floating-outcome STATE]
-  release-floating-tag.sh --apply TAG [--transport git|api] [--repo OWNER/REPO] [--expected-oid OID]
+  release-floating-tag.sh --apply TAG [--repo OWNER/REPO] [--remote NAME] [--expected-oid OID]
 EOF
   exit 2
 }
@@ -51,11 +83,15 @@ die() {
   exit 1
 }
 
+require_python3() {
+  command -v python3 >/dev/null 2>&1 || die "python3 is required"
+}
+
 mode=""
 tag=""
 base_ref="${PIPELOCK_RELEASE_BASE_REF:-}"
 repo="${GITHUB_REPOSITORY:-}"
-transport="git"
+remote="origin"
 expected_oid=""
 summary_file=""
 homebrew_outcome=""
@@ -78,9 +114,9 @@ while [ $# -gt 0 ]; do
       repo="$2"
       shift 2
       ;;
-    --transport)
+    --remote)
       [ $# -ge 2 ] || usage
-      transport="$2"
+      remote="$2"
       shift 2
       ;;
     --expected-oid)
@@ -141,29 +177,9 @@ if printf '%s\n' "$tag" | grep -qE "$STABLE_TAG_RE"; then
   major="${major%%.*}"
 fi
 
-filter_workflow_paths() {
-  awk '{
-    l = tolower($0)
-    if (l == ".github/workflows" || index(l, ".github/workflows/") == 1) {
-      print $0
-    }
-  }' | sort -u
-}
-
-join_csv() {
-  awk 'BEGIN { first = 1 } { if (!first) printf ", "; printf "%s", $0; first = 0 }'
-}
-
 run_preflight() {
   if [ -z "$major" ]; then
     echo "  [ok]   floating tag workflow gate: skipped (${tag} is a prerelease; does not move a floating major tag)"
-    return 0
-  fi
-
-  local newest_local
-  newest_local="$( (git -C "$REPO_ROOT" tag -l "v${major}.*" | grep -E "^v${major}\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$" || true; printf '%s\n' "$tag") | sort -V | tail -n 1 )"
-  if [ "$newest_local" != "$tag" ]; then
-    echo "  [ok]   floating tag workflow gate: skipped (${tag} is older than ${newest_local}; does not move v${major})"
     return 0
   fi
 
@@ -194,31 +210,114 @@ run_preflight() {
     return 1
   fi
 
-  # Inspect every commit in merge_base..HEAD (including merge commits, renames,
-  # and add-then-revert commits): GitHub's receive-pack rejects GITHUB_TOKEN
-  # tag pushes that introduce off-branch commits touching .github/workflows/*.
-  local off_main_wf
-  off_main_wf="$(git -C "$REPO_ROOT" log --format='' --name-only --no-renames -m "${merge_base}..HEAD" | filter_workflow_paths)"
-  if [ -n "$off_main_wf" ]; then
-    local wf_csv short_base
-    wf_csv="$(printf '%s\n' "$off_main_wf" | join_csv)"
-    short_base="$(printf '%s' "$merge_base" | cut -c1-10)"
-    echo "  [FAIL] floating tag workflow gate: off-main commits (${short_base}..HEAD) touch .github/workflows/* (${wf_csv}); GitHub rejects GITHUB_TOKEN moving floating tag v${major} without workflows permission. Land non-secret workflow and Action-pin updates on main before freezing the release base." >&2
+  require_python3
+
+  # Inspect every commit in resolved_base..HEAD using NUL-delimited Git paths
+  # so non-ASCII or quoted filenames cannot bypass the prefix check, and compare
+  # merges against their base-branch parent so a clean merge of main into a
+  # code-only release branch does not trip on workflows inherited from main.
+  local inspect_out
+  if ! inspect_out="$(python3 - "$REPO_ROOT" "$resolved_base" "$merge_base" <<'PY'
+import subprocess
+import sys
+
+repo_root, resolved_base, merge_base = sys.argv[1:4]
+
+
+def git_bytes(*args: str) -> bytes:
+    return subprocess.check_output(["git", "-C", repo_root, "-c", "core.quotePath=false", *args])
+
+
+def is_ancestor(older: str, newer: str) -> bool:
+    res = subprocess.run(
+        ["git", "-C", repo_root, "merge-base", "--is-ancestor", older, newer],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+def is_workflow_path(raw: bytes) -> bool:
+    lower = raw.lower()
+    return lower == b".github/workflows" or lower.startswith(b".github/workflows/")
+
+
+def fmt_path(raw: bytes) -> str:
+    text = raw.decode("utf-8", "backslashreplace")
+    return text.replace("\n", "\\n").replace("\r", "\\r")
+
+
+def collect_wf(nul_output: bytes, dest: set[bytes]) -> None:
+    for item in nul_output.split(b"\0"):
+        if item and is_workflow_path(item):
+            dest.add(item)
+
+
+off_main_wf: set[bytes] = set()
+rev_lines = git_bytes("rev-list", "--parents", f"{resolved_base}..HEAD").decode("ascii").splitlines()
+for line in rev_lines:
+    parts = line.split()
+    if not parts:
+        continue
+    commit = parts[0]
+    parents = parts[1:]
+    if not parents:
+        collect_wf(git_bytes("ls-tree", "-r", "--name-only", "-z", commit), off_main_wf)
+    elif len(parents) == 1:
+        collect_wf(
+            git_bytes("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", parents[0], commit),
+            off_main_wf,
+        )
+    else:
+        base_parents = [p for p in parents if is_ancestor(p, resolved_base)]
+        if base_parents:
+            # Keep only maximal base parents so an octopus merge of two base
+            # commits does not falsely flag workflow changes between them.
+            maximal = [
+                p for p in base_parents
+                if not any(other != p and is_ancestor(p, other) for other in base_parents)
+            ]
+            for bp in maximal:
+                collect_wf(
+                    git_bytes("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", bp, commit),
+                    off_main_wf,
+                )
+        else:
+            # Merge of off-main branches: individual commits on all branches are
+            # inspected above; diff against the first parent to catch evil-merge edits.
+            collect_wf(
+                git_bytes("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", parents[0], commit),
+                off_main_wf,
+            )
+
+base_drift_wf: set[bytes] = set()
+collect_wf(
+    git_bytes("diff", "--name-only", "--no-renames", "-z", f"{merge_base}..{resolved_base}"),
+    base_drift_wf,
+)
+
+print("OFF_MAIN=" + ", ".join(fmt_path(p) for p in sorted(off_main_wf)))
+print("BASE_DRIFT=" + ", ".join(fmt_path(p) for p in sorted(base_drift_wf)))
+PY
+)"; then
+    echo "  [FAIL] floating tag workflow gate: failed to inspect off-main workflow diffs against ${resolved_base}" >&2
     return 1
   fi
 
-  # Warn if the default branch itself changed workflows after the freeze base.
-  local base_drift_wf
-  base_drift_wf="$(git -C "$REPO_ROOT" diff --name-only "${merge_base}..${resolved_base}" | filter_workflow_paths)"
-  if [ -n "$base_drift_wf" ]; then
-    local drift_csv short_base
-    drift_csv="$(printf '%s\n' "$base_drift_wf" | join_csv)"
-    short_base="$(printf '%s' "$merge_base" | cut -c1-10)"
-    echo "  [warn] floating tag workflow gate: ${resolved_base} modified .github/workflows/* (${drift_csv}) after freeze base ${short_base}; monitor v${major} in release-publish." >&2
+  local off_main_csv base_drift_csv short_base
+  off_main_csv="$(printf '%s\n' "$inspect_out" | sed -n 's/^OFF_MAIN=//p' | head -n 1)"
+  base_drift_csv="$(printf '%s\n' "$inspect_out" | sed -n 's/^BASE_DRIFT=//p' | head -n 1)"
+  short_base="$(printf '%s' "$merge_base" | cut -c1-10)"
+
+  if [ -n "$off_main_csv" ]; then
+    echo "  [FAIL] floating tag workflow gate: off-main commits (${short_base}..HEAD) touch .github/workflows/* (${off_main_csv}); GitHub rejects GITHUB_TOKEN moving floating tag v${major} without workflows permission. Land non-secret workflow and Action-pin updates on main before freezing the release base." >&2
+    return 1
   fi
 
-  local short_base
-  short_base="$(printf '%s' "$merge_base" | cut -c1-10)"
+  if [ -n "$base_drift_csv" ]; then
+    echo "  [warn] floating tag workflow gate: ${resolved_base} modified .github/workflows/* (${base_drift_csv}) after freeze base ${short_base}; monitor v${major} in release-publish." >&2
+  fi
+
   echo "  [ok]   floating tag workflow gate: off-main commits (${short_base}..HEAD) do not modify .github/workflows/*"
   return 0
 }
@@ -229,9 +328,85 @@ require_repo() {
   fi
 }
 
+GH_API_STATUS=""
+GH_API_BODY=""
+GH_API_ERR=""
+
+gh_api_get() {
+  local endpoint="$1"
+  require_python3
+  local out_file err_file body_file rc=0
+  out_file="$(mktemp)"
+  err_file="$(mktemp)"
+  body_file="$(mktemp)"
+  register_temp_file "$out_file"
+  register_temp_file "$err_file"
+  register_temp_file "$body_file"
+  GH_API_STATUS=""
+  GH_API_BODY=""
+  GH_API_ERR=""
+
+  if gh api -i "$endpoint" >"$out_file" 2>"$err_file"; then
+    rc=0
+  else
+    rc=$?
+  fi
+
+  GH_API_STATUS="$(python3 - "$out_file" "$err_file" "$body_file" "$rc" <<'PY'
+import re
+import sys
+
+out_path, err_path, body_path, rc_str = sys.argv[1:5]
+rc = int(rc_str)
+raw_out = open(out_path, "rb").read().decode("utf-8", "replace")
+raw_err = open(err_path, "rb").read().decode("utf-8", "replace")
+
+status = ""
+body = raw_out
+
+if re.match(r"^HTTP/[0-9.]+\s+[0-9]{3}\b", raw_out):
+    rest = raw_out
+    while re.match(r"^HTTP/[0-9.]+\s+[0-9]{3}\b", rest):
+        m = re.match(r"^HTTP/[0-9.]+\s+([0-9]{3})\b", rest)
+        status = m.group(1)
+        sep = re.search(r"\r?\n\r?\n", rest)
+        if not sep:
+            rest = ""
+            break
+        rest = rest[sep.end():]
+    body = rest
+else:
+    # Fallback when a test stub omits HTTP headers: parse only an explicit HTTP
+    # status code from stderr (`... (HTTP NNN)` or leading `HTTP[/x] NNN`).
+    # Never classify a bare "Not Found" substring as 404.
+    err_lines = [line.strip() for line in raw_err.splitlines() if line.strip()]
+    for line in reversed(err_lines):
+        m = re.search(r"\(HTTP\s+([0-9]{3})\)\s*$", line)
+        if not m:
+            m = re.match(r"^HTTP(?:/[0-9.]+)?\s+([0-9]{3})\b", line)
+        if m:
+            status = m.group(1)
+            break
+    if not status and rc == 0:
+        status = "200"
+
+with open(body_path, "w", encoding="utf-8") as fh:
+    fh.write(body)
+print(status)
+PY
+)"
+  GH_API_BODY="$(cat "$body_file")"
+  GH_API_ERR="$(cat "$err_file")"
+  rm -f "$out_file" "$err_file" "$body_file"
+  return "$rc"
+}
+
+RELEASE_FOUND=""
 RELEASE_ID=""
 RELEASE_DRAFT=""
 RELEASE_PRERELEASE=""
+RELEASE_ASSET_COUNT=""
+RELEASE_HAS_SIGNED_MANIFEST=""
 TARGET_COMMIT=""
 ALIAS_STATE=""
 ALIAS_REF_OID=""
@@ -239,27 +414,57 @@ ALIAS_REF_TYPE=""
 ALIAS_COMMIT=""
 
 resolve_release_state() {
-  local json parsed
-  if ! json="$(gh api "repos/${repo}/releases/tags/${tag}" 2>&1)"; then
-    die "could not read GitHub Release for ${tag} in ${repo}: ${json}"
+  RELEASE_FOUND=""
+  RELEASE_ID=""
+  RELEASE_DRAFT=""
+  RELEASE_PRERELEASE=""
+  RELEASE_ASSET_COUNT="0"
+  RELEASE_HAS_SIGNED_MANIFEST="false"
+
+  local rc=0
+  if gh_api_get "repos/${repo}/releases/tags/${tag}"; then
+    rc=0
+  else
+    rc=$?
   fi
+
+  if [ "$GH_API_STATUS" = "404" ]; then
+    RELEASE_FOUND="false"
+    return 0
+  fi
+
+  if [ "$rc" -ne 0 ] || [ "$GH_API_STATUS" != "200" ]; then
+    die "could not read GitHub Release for ${tag} in ${repo} (HTTP ${GH_API_STATUS:-unknown}): ${GH_API_ERR:-$GH_API_BODY}"
+  fi
+
+  local parsed
   parsed="$(jq -r --arg t "$tag" '
     if (.tag_name // "") != $t then error("release tag_name mismatch")
     elif (.id | type) != "number" then error("missing release id")
     elif (.draft | type) != "boolean" or (.prerelease | type) != "boolean" then error("missing draft/prerelease flags")
-    else "\(.id)\t\(.draft)\t\(.prerelease)"
+    elif (.assets | type) != "array" then error("missing assets array")
+    else
+      ((any(.assets[]; (.name // "") == "release.json")) and
+       (any(.assets[]; (.name // "") == "release.json.sig"))) as $has_manifest |
+      "\(.id)\t\(.draft)\t\(.prerelease)\t\(.assets | length)\t\($has_manifest)"
     end
-  ' <<<"$json")" || die "malformed GitHub Release payload for ${tag}"
-  IFS=$'\t' read -r RELEASE_ID RELEASE_DRAFT RELEASE_PRERELEASE <<<"$parsed"
+  ' <<<"$GH_API_BODY")" || die "malformed GitHub Release payload for ${tag}"
+  IFS=$'\t' read -r RELEASE_ID RELEASE_DRAFT RELEASE_PRERELEASE RELEASE_ASSET_COUNT RELEASE_HAS_SIGNED_MANIFEST <<<"$parsed"
+  RELEASE_FOUND="true"
 }
 
 resolve_tag_commit_api() {
-  local ref_json ref_type ref_sha tag_json obj_type obj_sha
-  if ! ref_json="$(gh api "repos/${repo}/git/ref/tags/${tag}" 2>&1)"; then
-    die "could not read refs/tags/${tag} in ${repo}: ${ref_json}"
+  local rc=0 ref_type ref_sha obj_type obj_sha
+  if gh_api_get "repos/${repo}/git/ref/tags/${tag}"; then
+    rc=0
+  else
+    rc=$?
   fi
-  ref_type="$(jq -r '.object.type // ""' <<<"$ref_json")"
-  ref_sha="$(jq -r '.object.sha // ""' <<<"$ref_json")"
+  if [ "$rc" -ne 0 ] || [ "$GH_API_STATUS" != "200" ]; then
+    die "could not read refs/tags/${tag} in ${repo} (HTTP ${GH_API_STATUS:-unknown}): ${GH_API_ERR:-$GH_API_BODY}"
+  fi
+  ref_type="$(jq -r '.object.type // ""' <<<"$GH_API_BODY")"
+  ref_sha="$(jq -r '.object.sha // ""' <<<"$GH_API_BODY")"
   if ! printf '%s\n' "$ref_sha" | grep -qE "$HEX40_RE"; then
     die "refs/tags/${tag} returned invalid object sha '${ref_sha}'"
   fi
@@ -268,11 +473,16 @@ resolve_tag_commit_api() {
       TARGET_COMMIT="$ref_sha"
       ;;
     tag)
-      if ! tag_json="$(gh api "repos/${repo}/git/tags/${ref_sha}" 2>&1)"; then
-        die "could not read annotated tag object ${ref_sha} for ${tag}: ${tag_json}"
+      if gh_api_get "repos/${repo}/git/tags/${ref_sha}"; then
+        rc=0
+      else
+        rc=$?
       fi
-      obj_type="$(jq -r '.object.type // ""' <<<"$tag_json")"
-      obj_sha="$(jq -r '.object.sha // ""' <<<"$tag_json")"
+      if [ "$rc" -ne 0 ] || [ "$GH_API_STATUS" != "200" ]; then
+        die "could not read annotated tag object ${ref_sha} for ${tag} (HTTP ${GH_API_STATUS:-unknown}): ${GH_API_ERR:-$GH_API_BODY}"
+      fi
+      obj_type="$(jq -r '.object.type // ""' <<<"$GH_API_BODY")"
+      obj_sha="$(jq -r '.object.sha // ""' <<<"$GH_API_BODY")"
       [ "$obj_type" = "commit" ] || die "refs/tags/${tag} points to ${obj_type}, expected commit"
       printf '%s\n' "$obj_sha" | grep -qE "$HEX40_RE" || die "annotated tag ${tag} returned invalid commit sha '${obj_sha}'"
       TARGET_COMMIT="$obj_sha"
@@ -289,23 +499,22 @@ inspect_floating_alias_api() {
   ALIAS_REF_TYPE=""
   ALIAS_COMMIT=""
 
-  local err_file ref_json tag_json obj_type obj_sha
-  err_file="$(mktemp)"
-  if ! ref_json="$(gh api "repos/${repo}/git/ref/tags/v${major}" 2>"$err_file")"; then
-    if grep -qE 'HTTP 404|Not Found|"status":[[:space:]]*"404"' "$err_file"; then
-      rm -f "$err_file"
-      ALIAS_STATE="MISSING"
-      return 0
-    fi
-    local err_msg
-    err_msg="$(cat "$err_file")"
-    rm -f "$err_file"
-    die "could not read refs/tags/v${major} in ${repo}: ${err_msg}"
+  local rc=0 obj_type obj_sha
+  if gh_api_get "repos/${repo}/git/ref/tags/v${major}"; then
+    rc=0
+  else
+    rc=$?
   fi
-  rm -f "$err_file"
+  if [ "$GH_API_STATUS" = "404" ]; then
+    ALIAS_STATE="MISSING"
+    return 0
+  fi
+  if [ "$rc" -ne 0 ] || [ "$GH_API_STATUS" != "200" ]; then
+    die "could not read refs/tags/v${major} in ${repo} (HTTP ${GH_API_STATUS:-unknown}): ${GH_API_ERR:-$GH_API_BODY}"
+  fi
 
-  ALIAS_REF_TYPE="$(jq -r '.object.type // ""' <<<"$ref_json")"
-  ALIAS_REF_OID="$(jq -r '.object.sha // ""' <<<"$ref_json")"
+  ALIAS_REF_TYPE="$(jq -r '.object.type // ""' <<<"$GH_API_BODY")"
+  ALIAS_REF_OID="$(jq -r '.object.sha // ""' <<<"$GH_API_BODY")"
   printf '%s\n' "$ALIAS_REF_OID" | grep -qE "$HEX40_RE" || die "refs/tags/v${major} returned invalid object sha '${ALIAS_REF_OID}'"
 
   if [ "$ALIAS_REF_TYPE" != "tag" ]; then
@@ -313,11 +522,16 @@ inspect_floating_alias_api() {
     return 0
   fi
 
-  if ! tag_json="$(gh api "repos/${repo}/git/tags/${ALIAS_REF_OID}" 2>&1)"; then
-    die "could not read annotated tag object ${ALIAS_REF_OID} for v${major}: ${tag_json}"
+  if gh_api_get "repos/${repo}/git/tags/${ALIAS_REF_OID}"; then
+    rc=0
+  else
+    rc=$?
   fi
-  obj_type="$(jq -r '.object.type // ""' <<<"$tag_json")"
-  obj_sha="$(jq -r '.object.sha // ""' <<<"$tag_json")"
+  if [ "$rc" -ne 0 ] || [ "$GH_API_STATUS" != "200" ]; then
+    die "could not read annotated tag object ${ALIAS_REF_OID} for v${major} (HTTP ${GH_API_STATUS:-unknown}): ${GH_API_ERR:-$GH_API_BODY}"
+  fi
+  obj_type="$(jq -r '.object.type // ""' <<<"$GH_API_BODY")"
+  obj_sha="$(jq -r '.object.sha // ""' <<<"$GH_API_BODY")"
   if [ "$obj_type" != "commit" ]; then
     ALIAS_STATE="NESTED"
     ALIAS_COMMIT="$obj_sha"
@@ -332,6 +546,74 @@ inspect_floating_alias_api() {
   fi
 }
 
+verify_remote_matches_repo() {
+  require_python3
+  local fetch_urls push_urls
+  if ! fetch_urls="$(git remote get-url --all "$remote" 2>/dev/null)" || [ -z "$fetch_urls" ]; then
+    die "git remote '${remote}' is not configured"
+  fi
+  push_urls="$(git remote get-url --all --push "$remote" 2>/dev/null || printf '%s' "$fetch_urls")"
+  python3 - "$repo" "$remote" "$fetch_urls" "$push_urls" <<'PY'
+import re
+import sys
+
+repo, remote, fetch_urls, push_urls = sys.argv[1:5]
+expected = repo.lower()
+
+
+def check_url(label: str, url: str) -> None:
+    if url.startswith(("/", "./", "../", "file://")):
+        return
+    m = re.match(r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", url)
+    if not m:
+        m = re.match(r"^[^@:/]+@([^:]+):(.+)$", url)
+    if not m:
+        sys.stderr.write(f"release-floating-tag: remote '{remote}' {label} URL '{url}' cannot be verified against --repo '{repo}'\n")
+        sys.exit(1)
+    host = m.group(1).lower()
+    path = m.group(2).rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    if host != "github.com" or path.lower() != expected:
+        sys.stderr.write(
+            f"release-floating-tag: remote '{remote}' {label} URL '{url}' does not match --repo '{repo}'\n"
+        )
+        sys.exit(1)
+
+
+for line in fetch_urls.splitlines():
+    if line.strip():
+        check_url("fetch", line.strip())
+for line in push_urls.splitlines():
+    if line.strip():
+        check_url("push", line.strip())
+PY
+}
+
+verify_remote_target_tag() {
+  local tmp_ref="refs/tags/__pipelock_target_probe_$$"
+  register_temp_ref "$tmp_ref"
+  if ! git fetch --no-tags --quiet "$remote" "+refs/tags/${tag}:${tmp_ref}" 2>/dev/null; then
+    die "could not fetch refs/tags/${tag} from remote '${remote}'"
+  fi
+  local remote_commit
+  if ! remote_commit="$(git rev-parse --verify "${tmp_ref}^{commit}" 2>/dev/null)"; then
+    git update-ref -d "$tmp_ref" >/dev/null 2>&1 || true
+    die "remote '${remote}' refs/tags/${tag} does not resolve to a commit"
+  fi
+  git update-ref -d "$tmp_ref" >/dev/null 2>&1 || true
+  if [ "$remote_commit" != "$TARGET_COMMIT" ]; then
+    die "remote '${remote}' refs/tags/${tag} points to ${remote_commit}, but ${repo} API reports ${TARGET_COMMIT}"
+  fi
+  if git show-ref --verify --quiet "refs/tags/${tag}"; then
+    local local_commit
+    local_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
+    if [ "$local_commit" != "$TARGET_COMMIT" ]; then
+      die "local refs/tags/${tag} points to ${local_commit}, expected ${TARGET_COMMIT} from ${repo}"
+    fi
+  fi
+}
+
 inspect_floating_alias_git() {
   ALIAS_STATE=""
   ALIAS_REF_OID=""
@@ -339,7 +621,7 @@ inspect_floating_alias_git() {
   ALIAS_COMMIT=""
 
   local ls_out
-  ls_out="$(git ls-remote origin "refs/tags/v${major}" "refs/tags/v${major}^{}")"
+  ls_out="$(git ls-remote "$remote" "refs/tags/v${major}" "refs/tags/v${major}^{}")"
   ALIAS_REF_OID="$(printf '%s\n' "$ls_out" | awk -v r="refs/tags/v${major}" '$2 == r { print $1; exit }')"
   if [ -z "$ALIAS_REF_OID" ]; then
     ALIAS_STATE="MISSING"
@@ -347,9 +629,11 @@ inspect_floating_alias_git() {
   fi
 
   local tmp_ref="refs/tags/__pipelock_floating_probe_$$"
-  if ! git fetch --no-tags --quiet origin "+refs/tags/v${major}:${tmp_ref}"; then
-    die "could not fetch refs/tags/v${major} from origin"
+  register_temp_ref "$tmp_ref"
+  if ! git fetch --no-tags --quiet "$remote" "+refs/tags/v${major}:${tmp_ref}"; then
+    die "could not fetch refs/tags/v${major} from remote '${remote}'"
   fi
+  ALIAS_REF_OID="$(git rev-parse --verify "$tmp_ref")"
   ALIAS_REF_TYPE="$(git cat-file -t "$ALIAS_REF_OID")"
   if [ "$ALIAS_REF_TYPE" != "tag" ]; then
     git update-ref -d "$tmp_ref" >/dev/null 2>&1 || true
@@ -401,19 +685,34 @@ write_summary() {
 run_check() {
   require_repo
   resolve_release_state
+
+  if [ "$RELEASE_FOUND" != "true" ]; then
+    echo "release_artifacts: MISSING (${tag}, no public GitHub Release found in ${repo})"
+    echo "::error::GitHub Release ${tag} was not found in ${repo} (HTTP 404)" >&2
+    write_summary "MISSING (no GitHub Release found for \`${tag}\`)" "BLOCKED (release is missing)" "Publish \`${tag}\` through the Release workflow before reconciling floating pointers."
+    return 1
+  fi
+
   resolve_tag_commit_api
 
   if [ "$RELEASE_DRAFT" != "false" ]; then
     echo "release_artifacts: UNPUBLISHED (${tag}, release_id=${RELEASE_ID}, draft=${RELEASE_DRAFT})"
-    write_summary "UNPUBLISHED (\`draft=true\`, release_id=${RELEASE_ID})" "BLOCKED (release is not public)" ""
+    write_summary "UNPUBLISHED (\`draft=true\`, release_id=${RELEASE_ID})" "BLOCKED (release is not public)" "Finish publishing \`${tag}\` through the Release workflow before moving floating pointers."
     return 1
   fi
 
-  echo "release_artifacts: PUBLIC (${tag}, release_id=${RELEASE_ID}, commit=${TARGET_COMMIT})"
+  if [ "$RELEASE_ASSET_COUNT" -eq 0 ] || [ "$RELEASE_HAS_SIGNED_MANIFEST" != "true" ]; then
+    echo "release_artifacts: INCOMPLETE (${tag}, release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, signed_manifest=${RELEASE_HAS_SIGNED_MANIFEST})"
+    echo "::error::${tag} GitHub Release (release_id=${RELEASE_ID}) is public but incomplete (assets=${RELEASE_ASSET_COUNT}, signed_manifest=${RELEASE_HAS_SIGNED_MANIFEST})" >&2
+    write_summary "INCOMPLETE (release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, signed_manifest=\`${RELEASE_HAS_SIGNED_MANIFEST}\`)" "BLOCKED (release artifacts incomplete)" "Inspect attached release assets for \`${tag}\` before advancing floating pointers."
+    return 1
+  fi
+
+  echo "release_artifacts: PUBLIC (${tag}, release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, commit=${TARGET_COMMIT})"
 
   if [ -z "$major" ] || [ "$RELEASE_PRERELEASE" = "true" ]; then
     echo "floating_alias: NOT_APPLICABLE (${tag} is a prerelease)"
-    write_summary "PUBLIC (release_id=${RELEASE_ID}, commit \`${TARGET_COMMIT}\`)" "NOT APPLICABLE (prerelease)" ""
+    write_summary "PUBLIC (release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, commit \`${TARGET_COMMIT}\`)" "NOT APPLICABLE (prerelease)" ""
     return 0
   fi
 
@@ -421,35 +720,32 @@ run_check() {
   newest="$(GITHUB_REPOSITORY="$repo" "$SCRIPT_DIR/release-is-newest.sh" "$tag" --same-major)"
   if [ "$newest" != "true" ]; then
     echo "floating_alias: NOT_MOVED (${tag} is not the newest public stable release in v${major})"
-    write_summary "PUBLIC (release_id=${RELEASE_ID}, commit \`${TARGET_COMMIT}\`)" "NOT MOVED (not newest public stable in \`v${major}\`)" ""
+    write_summary "PUBLIC (release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, commit \`${TARGET_COMMIT}\`)" "NOT MOVED (not newest public stable in \`v${major}\`)" ""
     return 0
   fi
 
   inspect_floating_alias_api
   if [ "$ALIAS_STATE" = "CURRENT" ]; then
     echo "floating_alias: CURRENT (refs/tags/v${major} -> ${TARGET_COMMIT} via annotated tag ${ALIAS_REF_OID})"
-    write_summary "PUBLIC (release_id=${RELEASE_ID}, commit \`${TARGET_COMMIT}\`)" "CURRENT (\`v${major}\` -> \`${TARGET_COMMIT}\`)" ""
+    write_summary "PUBLIC (release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, commit \`${TARGET_COMMIT}\`)" "CURRENT (\`v${major}\` -> \`${TARGET_COMMIT}\`)" ""
     return 0
   fi
 
   local detail
   detail="refs/tags/v${major} is ${ALIAS_STATE} (ref=${ALIAS_REF_TYPE:-missing}:${ALIAS_REF_OID:-none}, commit=${ALIAS_COMMIT:-none}, expected flat annotated tag -> ${TARGET_COMMIT})"
   echo "floating_alias: ${ALIAS_STATE} (${detail})"
-  echo "::error::${tag} release artifacts are PUBLIC (release_id=${RELEASE_ID}), but floating Action alias v${major} is ${ALIAS_STATE}: ${detail}" >&2
+  echo "::error::${tag} release artifacts are PUBLIC (release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}), but floating Action alias v${major} is ${ALIAS_STATE}: ${detail}" >&2
   echo "Recovery (transient failure): gh run rerun <run-id> --failed" >&2
-  echo "Recovery (workflow-permission rejection on an immutable off-main tag): scripts/release-floating-tag.sh --apply --transport api --repo ${repo} ${tag}" >&2
+  echo "Recovery (workflow-permission rejection on an immutable off-main tag): scripts/release-floating-tag.sh --apply --repo ${repo} ${tag}" >&2
 
   local recovery_md
-  recovery_md="**Recovery:** \`${tag}\` release artifacts are already **PUBLIC**; only the floating alias \`v${major}\` needs reconciliation. For transient failures, rerun failed jobs (\`gh run rerun <run-id> --failed\`). If GitHub rejected \`GITHUB_TOKEN\` due to an off-main \`.github/workflows/*\` diff on an immutable signed tag, reconcile with an authorized \`workflow\`-scoped \`gh\` session: \`scripts/release-floating-tag.sh --apply --transport api --repo ${repo} ${tag}\`"
-  write_summary "PUBLIC (release_id=${RELEASE_ID}, commit \`${TARGET_COMMIT}\`)" "**${ALIAS_STATE}** (${detail})" "$recovery_md"
+  recovery_md="**Recovery:** \`${tag}\` release artifacts are already **PUBLIC** (${RELEASE_ASSET_COUNT} assets); only the floating alias \`v${major}\` needs reconciliation. For transient failures, rerun failed jobs (\`gh run rerun <run-id> --failed\`). If GitHub rejected \`GITHUB_TOKEN\` due to an off-main \`.github/workflows/*\` diff on an immutable signed tag, reconcile from a clean checkout with authorized \`workflow\`-scoped Git credentials: \`scripts/release-floating-tag.sh --apply --repo ${repo} ${tag}\`"
+  write_summary "PUBLIC (release_id=${RELEASE_ID}, assets=${RELEASE_ASSET_COUNT}, commit \`${TARGET_COMMIT}\`)" "**${ALIAS_STATE}** (${detail})" "$recovery_md"
   return 1
 }
 
 run_apply() {
-  case "$transport" in
-    git|api) ;;
-    *) die "--transport must be 'git' or 'api' (got '${transport}')" ;;
-  esac
+  [ -n "$remote" ] || die "--remote must not be empty"
 
   if [ -n "$expected_oid" ] && ! printf '%s\n' "$expected_oid" | grep -qE "$HEX40_RE"; then
     die "--expected-oid must be a 40-char hex SHA (got '${expected_oid}')"
@@ -463,8 +759,12 @@ run_apply() {
   require_repo
 
   resolve_release_state
+  [ "$RELEASE_FOUND" = "true" ] || \
+    die "refusing to move v${major}: GitHub Release ${tag} was not found in ${repo}"
   [ "$RELEASE_DRAFT" = "false" ] && [ "$RELEASE_PRERELEASE" = "false" ] || \
     die "refusing to move v${major}: GitHub Release ${tag} is not a public stable release (draft=${RELEASE_DRAFT}, prerelease=${RELEASE_PRERELEASE})"
+  [ "$RELEASE_ASSET_COUNT" -gt 0 ] && [ "$RELEASE_HAS_SIGNED_MANIFEST" = "true" ] || \
+    die "refusing to move v${major}: GitHub Release ${tag} has incomplete assets (assets=${RELEASE_ASSET_COUNT}, signed_manifest=${RELEASE_HAS_SIGNED_MANIFEST})"
 
   local newest
   newest="$(GITHUB_REPOSITORY="$repo" "$SCRIPT_DIR/release-is-newest.sh" "$tag" --same-major)"
@@ -473,42 +773,11 @@ run_apply() {
     return 0
   fi
 
-  if [ "$transport" = "api" ]; then
-    resolve_tag_commit_api
-    inspect_floating_alias_api
-    if [ -n "$expected_oid" ] && [ "$ALIAS_REF_OID" != "$expected_oid" ]; then
-      die "refusing to move v${major}: remote OID '${ALIAS_REF_OID:-missing}' does not match --expected-oid '${expected_oid}'"
-    fi
-    if [ "$ALIAS_STATE" = "CURRENT" ]; then
-      echo "Floating tag v${major} already points to ${tag} (${TARGET_COMMIT}); no change needed."
-      return 0
-    fi
-    local new_tag_sha
-    if ! new_tag_sha="$(gh api -X POST "repos/${repo}/git/tags" \
-      -f tag="v${major}" \
-      -f message="Update v${major} to ${tag}" \
-      -f object="${TARGET_COMMIT}" \
-      -f type=commit --jq '.sha' 2>&1)"; then
-      die "failed to create annotated tag object for v${major}: ${new_tag_sha}"
-    fi
-    printf '%s\n' "$new_tag_sha" | grep -qE "$HEX40_RE" || die "GitHub returned invalid tag sha '${new_tag_sha}'"
-    if [ "$ALIAS_STATE" = "MISSING" ]; then
-      gh api -X POST "repos/${repo}/git/refs" -f ref="refs/tags/v${major}" -f sha="${new_tag_sha}" >/dev/null
-    else
-      gh api -X PATCH "repos/${repo}/git/refs/tags/v${major}" -f sha="${new_tag_sha}" -F force=true >/dev/null
-    fi
-    inspect_floating_alias_api
-    [ "$ALIAS_STATE" = "CURRENT" ] && [ "$ALIAS_REF_OID" = "$new_tag_sha" ] || \
-      die "post-update verification failed for v${major} (state=${ALIAS_STATE}, ref=${ALIAS_REF_OID}, expected=${new_tag_sha})"
-    echo "Moved floating tag v${major} to ${tag} (${TARGET_COMMIT}) via GitHub Git Data API (annotated tag ${new_tag_sha})"
-    return 0
-  fi
-
-  # --transport git (default in release-publish with GITHUB_TOKEN):
-  # Resolves TAG^{commit} locally, skips push when origin already points flatly
-  # to that commit, and updates with --force-with-lease otherwise.
-  TARGET_COMMIT="$(git rev-parse --verify "${tag}^{commit}")"
+  verify_remote_matches_repo
+  resolve_tag_commit_api
+  verify_remote_target_tag
   inspect_floating_alias_git
+
   if [ -n "$expected_oid" ] && [ "$ALIAS_REF_OID" != "$expected_oid" ]; then
     die "refusing to move v${major}: remote OID '${ALIAS_REF_OID:-missing}' does not match --expected-oid '${expected_oid}'"
   fi
@@ -517,15 +786,20 @@ run_apply() {
     return 0
   fi
 
-  git config user.name "github-actions[bot]"
-  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   local floating_ref="refs/tags/v${major}"
-  # The ^{} suffix dereferences TAG (annotated tag) to its commit.
-  # Without it, git tag -fa "v${major}" "${tag}" creates a nested tag
-  # (v3 -> v3.4.0 -> commit) which clutters ls-remote and some tooling rejects it.
-  git tag -fa "v${major}" "${tag}^{}" -m "Update v${major} to ${tag}"
-  git push origin "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"
-  echo "Moved floating tag v${major} to ${tag}"
+  # Create a flat annotated tag pointing directly to the verified commit SHA
+  # (never bare "${tag}", which could collide with a local branch or produce a
+  # nested tag object). Use transient -c identity only in CI or when no local
+  # Git identity is configured so operator repositories are never modified.
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] || ! git var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
+    git -c user.name="github-actions[bot]" \
+        -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+        tag -fa "v${major}" "$TARGET_COMMIT" -m "Update v${major} to ${tag}"
+  else
+    git tag -fa "v${major}" "$TARGET_COMMIT" -m "Update v${major} to ${tag}"
+  fi
+  git push "$remote" "$floating_ref" --force-with-lease="${floating_ref}:${ALIAS_REF_OID}"
+  echo "Moved floating tag v${major} to ${tag} (${TARGET_COMMIT})"
 }
 
 case "$mode" in

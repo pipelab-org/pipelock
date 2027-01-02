@@ -1759,7 +1759,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
-        run: scripts/release-floating-tag.sh --apply --transport git --repo "$GITHUB_REPOSITORY" "$TAG_NAME"
+        run: scripts/release-floating-tag.sh --apply --repo "$GITHUB_REPOSITORY" "$TAG_NAME"
 
       # Independently verify via GitHub API that the release is public and any
       # applicable floating major alias matches TAG^{commit}, distinguishing
