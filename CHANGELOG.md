@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Programs started by either command can now flush saved files to disk. SQLite, package managers and some coding agents failed with `disk I/O error` or `Operation not permitted`. Node programs also start under `guard` on systems where `/etc/ssl/openssl.cnf` exists. The file and network restrictions are unchanged.
 
+Both commands now wait up to five seconds for open connections to finish before closing the signed record. Previously a connection still being approved when the program exited could be recorded after the session closed, and the next `guard` start then refused that record with `record observed after session_close`. A record already damaged this way is still refused. Keep it as evidence and point `flight_recorder.dir` at a new folder.
+
 ### Signing-key directory compatibility
 
 `agents/` and each `agents/<name>` must be real directories. Signature verification now refuses symlinks at those entries, including empty or dangling targets and names present only in `trusted_keys/`. A symlinked keystore root still works.

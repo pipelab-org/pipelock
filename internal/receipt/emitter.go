@@ -1744,7 +1744,7 @@ var ErrRootAlreadyEmitted = fmt.Errorf("transcript root already emitted")
 // ErrChainSealed is returned when Emit is called after EmitSessionClose or
 // EmitTranscriptRoot. Once a session close or transcript root is emitted,
 // the chain is sealed and no more receipts can be added.
-var ErrChainSealed = fmt.Errorf("chain sealed: transcript root already emitted")
+var ErrChainSealed = fmt.Errorf("chain sealed: session close or transcript root already emitted")
 
 // EmitTranscriptRoot computes and records the transcript root for the current chain.
 // Single-shot: returns ErrRootAlreadyEmitted on subsequent calls. This prevents
