@@ -246,7 +246,7 @@ pipelock license crl verify crl.json --public-key /path/to/license.pub
 |---|---|---|
 | `--public-key` | embedded key, then configured key | Public key as a file path or raw hex. |
 | `--config` / `-c` | discovered config | Config file used to resolve the license public key when `--public-key` is omitted. |
-| `--mldsa-public-key-file` | configured or embedded trust | Public key file used with `--public-key` to verify a v2 CRL. |
+| `--mldsa-public-key-file` | none | Public key file used with `--public-key` to verify a v2 CRL. Explicit v2 CRL verification requires both `--public-key` and `--mldsa-public-key-file`. |
 
 The public key is resolved in order: `--public-key`, then the embedded build key
 (if the binary was built with one), then the configured license public key

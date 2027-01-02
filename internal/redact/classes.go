@@ -102,7 +102,7 @@ func classRegistry() []classPattern {
 
 // PipelockLicenseRegex matches the v1 and v2 token shapes. A signed license
 // starts with base64url-encoded JSON and carries at least 64 signature bytes.
-const PipelockLicenseRegex = `\bpipelock_lic_v[12]_eyJ[A-Za-z0-9_-]{86,}`
+const PipelockLicenseRegex = `pipelock_lic_v[12]_eyJ[A-Za-z0-9_-]{86,}`
 
 // tokenClasses is the API-key / bearer-credential category. High priority
 // so specific token formats win over generic patterns sharing the span.

@@ -24,6 +24,11 @@ import (
 // license payload (~200 bytes JSON + 64 bytes signature).
 const maxTokenBytes = 64 * 1024
 
+// MaxTokenFileBytes is the maximum file size accepted when loading a license
+// token from disk, covering maxTokenBytes plus the version prefix and trailing
+// line ending.
+const MaxTokenFileBytes = maxTokenBytes + len(dualTokenPrefix) + 2
+
 // tokenPrefix identifies the license token format version.
 const tokenPrefix = "pipelock_lic_" + "v1_" //nolint:gosec // G101: not a credential, license format prefix
 
@@ -192,6 +197,9 @@ func splitToken(token string) (payload, sig []byte, err error) {
 	// Reject oversized tokens before allocating memory for base64 decode.
 	if len(encoded) > maxTokenBytes {
 		return nil, nil, errors.New("license token exceeds maximum size")
+	}
+	if strings.ContainsAny(encoded, "\r\n") {
+		return nil, nil, errors.New("decode license: line breaks are not allowed")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {

@@ -104,6 +104,9 @@ func TestV390CRLContextReadErrorNamesRecovery(t *testing.T) {
 	dir := t.TempDir()
 
 	t.Run("permission", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses file permissions")
+		}
 		crlFile := filepath.Join(dir, "locked", "license.crl.json")
 		plantV390State(t, crlFile, 9)
 		if err := os.Chmod(crlHighWaterContextPath(crlFile), 0); err != nil {

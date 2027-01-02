@@ -505,3 +505,27 @@ func TestMLDSAPublicKeyFileErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestV1TokenRejectsEmbeddedLineBreaks(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := Issue(License{
+		ID:        "lic_crlf_test",
+		Email:     "test@example.com",
+		Org:       "example-org",
+		IssuedAt:  time.Now().Add(-time.Hour).Unix(),
+		ExpiresAt: time.Now().Add(24 * time.Hour).Unix(),
+	}, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid := len(tok) / 2
+	for _, sep := range []string{"\n", "\r", "\r\n"} {
+		wrapped := tok[:mid] + sep + tok[mid:]
+		if _, err := Verify(wrapped, pub); err == nil {
+			t.Fatalf("v1 ParseAndVerify accepted embedded %q", sep)
+		}
+	}
+}

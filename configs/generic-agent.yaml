@@ -352,7 +352,7 @@ dlp:
       severity: medium
       validator: mod97
     - name: "Pipelock License Token"
-      regex: '\bpipelock_lic_v[12]_eyJ[A-Za-z0-9_-]{86,}'
+      regex: 'pipelock_lic_v[12]_eyJ[A-Za-z0-9_-]{86,}'
       severity: high
 response_scanning:
   # authenticated_artifacts: exact signed rules artifacts (a bundle.yaml served

@@ -622,8 +622,8 @@ func (c *Config) resolveLicenseKey(configDir string) error {
 		}
 		p = filepath.Clean(p)
 		// Reject non-regular files (FIFOs, devices) that could hang
-		// startup, and oversized files since tokens are ~200 bytes.
-		const maxLicenseFileBytes int64 = 16 * 1024
+		// startup, and oversized files to match the shared v1/v2 license token size limit.
+		const maxLicenseFileBytes = int64(license.MaxTokenFileBytes)
 		info, err := os.Stat(p)
 		if err != nil {
 			return fmt.Errorf("stat license_file %s: %w", c.LicenseFile, err)

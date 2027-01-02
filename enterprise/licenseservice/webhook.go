@@ -1089,7 +1089,10 @@ func (h *WebhookHandler) RecoverCRLGenerationFromSignedCRL(ctx context.Context, 
 	// service must not regress below.
 	var keys []*pqsig.PublicKey
 	if h.cfg.CRLMLDSAKey != nil {
-		keys = []*pqsig.PublicKey{h.cfg.CRLMLDSAKey.PublicKey()}
+		keys = append(keys, h.rootMLDSA...)
+		if len(keys) == 0 {
+			keys = []*pqsig.PublicKey{h.cfg.CRLMLDSAKey.PublicKey()}
+		}
 	}
 	crl, err := license.ParseAndVerifyCRLSignatureOnly(signedCRL, pub, keys...)
 	if err != nil {
