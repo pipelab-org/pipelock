@@ -89,9 +89,10 @@ binding. Subcommands:
   generate      Generate one keypair bound to a recognised wire purpose
   export-public Export the public half of a generated signing key
   generate-mldsa Generate the ML-DSA-87 partner of a signing key
+  generate-witness Generate an ML-DSA-87 receipt witness key
   generate-escrow Generate a hybrid escrow keypair`,
 	}
-	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd(), keyGenerateMLDSACmd(), generateEscrowKeyCmd())
+	cmd.AddCommand(keyGenerateCmd(), keyExportPublicCmd(), keyGenerateMLDSACmd(), keyGenerateWitnessCmd(), generateEscrowKeyCmd())
 	return cmd
 }
 

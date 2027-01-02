@@ -22,6 +22,8 @@ import (
 	"time"
 
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	legacyreceipt "github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -2205,4 +2207,79 @@ func newCompactFixture(t *testing.T) compactOptions {
 		t.Fatal(err)
 	}
 	return compactOptions{receiptDir: dir, sessionID: "proxy", publicKey: hex.EncodeToString(pub)}
+}
+
+func TestRunCompactPreservesAutomaticWitness(t *testing.T) {
+	if !supportsCompactExchangeTest() {
+		t.Skip("atomic evidence directory exchange is unsupported")
+	}
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "evidence")
+	seed := filepath.Join(t.TempDir(), "witness.seed")
+	if _, err := pqsig.GenerateKeyFile(seed, evidencewitness.KeyPurpose); err != nil {
+		t.Fatal(err)
+	}
+	public, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true, WitnessKeyPath: seed}, nil, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	const session = "compact-example"
+	action := compactSignedReceipt(t, key, 0, contractreceipt.GenesisHash)
+	if err := r.Record(recorder.Entry{
+		SessionID: session, Type: contractreceipt.EvidenceEntryType, EventKind: "proxy_decision",
+		Transport: "fetch", Detail: action,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	name := evidencewitness.Filename(evidencewitness.Legacy, session)
+	// #nosec G304 -- automatic witness packet in the test temporary directory.
+	original, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runCompact(compactCmd(), compactOptions{receiptDir: dir, sessionID: session, publicKey: hex.EncodeToString(public)}); err != nil {
+		t.Fatal(err)
+	}
+	archives, err := filepath.Glob(filepath.Join(parent, ".pipelock-evidence-archive-*"))
+	if err != nil || len(archives) != 1 {
+		t.Fatalf("archives: %v, %v", archives, err)
+	}
+	for _, location := range []string{dir, archives[0]} {
+		path := filepath.Join(location, name)
+		aged := time.Now().Add(-72 * time.Hour)
+		if err := os.Chtimes(path, aged, aged); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recorder.ExpireOldFilesAcrossTree(location, 1, ""); err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G304 -- active or archive witness packet in the test temporary directory.
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(original, data) {
+			t.Fatalf("compaction or expiry changed the witness in %s: %v", location, err)
+		}
+	}
+}
+
+func TestRunCompactFailsWhenWitnessCopyFails(t *testing.T) {
+	if !supportsCompactExchangeTest() {
+		t.Skip("atomic evidence directory exchange is unsupported")
+	}
+	opts := newCompactFixture(t)
+	witnessPath := filepath.Join(opts.receiptDir, evidencewitness.Filename(evidencewitness.Legacy, opts.sessionID))
+	if err := os.WriteFile(witnessPath, bytes.Repeat([]byte("x"), evidencewitness.MaxPacketBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := runCompact(compactCmd(), opts)
+	if err == nil || !strings.Contains(err.Error(), "receipt witness for compaction") {
+		t.Fatalf("runCompact err = %v, want receipt witness for compaction error", err)
+	}
 }

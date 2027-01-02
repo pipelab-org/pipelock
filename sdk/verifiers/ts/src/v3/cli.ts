@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { claimsV3Input, openEvidence, parseHead, parseSequence } from "./input.js";
 import { canonicalV3 } from "./result.js";
 import { verifyV3Paths } from "./verify.js";
+import { verifyV3Witness } from "./witness.js";
 
 const usage =
   "Usage: pipelock-verifier-ts v3 [--key HEX]... [--allow-unpinned] [--allow-prefix] " +
@@ -35,8 +36,30 @@ export async function runV3Command(args: string[]): Promise<number> {
         format: { type: "string" },
         output: { type: "string" },
         claims: { type: "boolean" },
+        witness: { type: "string" },
+        "witness-key": { type: "string", multiple: true },
       },
     });
+
+    if (values.witness !== undefined || values["witness-key"] !== undefined) {
+      const allowed = new Set(["key", "witness", "witness-key", "output"]);
+      if (
+        values.key?.length !== 1 ||
+        Object.keys(values).some((name) => !allowed.has(name)) ||
+        (values.output !== undefined && values.output !== "result")
+      )
+        throw new Error(
+          "witness verification requires exactly one receipt pin and its own verification options",
+        );
+      const report = await verifyV3Witness(
+        positionals,
+        values.key[0],
+        values.witness,
+        values["witness-key"] ?? [],
+      );
+      process.stdout.write(JSON.stringify(report) + "\n");
+      return report.exit_code;
+    }
 
     if (values.claims) {
       if (

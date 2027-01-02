@@ -107,8 +107,8 @@ func TestInstallPreviewIncomingFilesBeforeValidation(t *testing.T) {
 				"mcp_binary_integrity: {manifest_path: manifest.json}\n"+
 				"learn_lock: {roster_path: list.json}\n"+
 				"learn: {privacy: {salt_source: 'file:"+filepath.Join(filepath.Dir(src), "private.txt")+"'}}\n"+
-				"flight_recorder: {signing_key_path: recovery.txt}\n")
-			want := []string{"license_file", "mediation_envelope.signing_key_path", "mcp_binary_integrity.manifest_path", "learn_lock.roster_path", "learn.privacy.salt_source"}
+				"flight_recorder: {signing_key_path: recovery.txt, witness_key_path: witness.key}\n")
+			want := []string{"license_file", "mediation_envelope.signing_key_path", "flight_recorder.witness_key_path", "mcp_binary_integrity.manifest_path", "learn_lock.roster_path", "learn.privacy.salt_source"}
 			calls := 0
 			env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error {
 				calls++

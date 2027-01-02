@@ -2,13 +2,13 @@
   {
     "package": "cmd/pipelock-verifier",
     "role": "v3-verifier",
-    "reason": "Chain verifies v3. Legacy receipt, replay, recheck, completeness, independent and audit packet commands refuse v3.",
+    "reason": "Chain verifies v3 and witness verify checks detached witnesses. Legacy receipt, replay, recheck, completeness, independent and audit packet commands refuse v3.",
     "test": "TestLegacyVerifierCommandsRefuseV3"
   },
   {
     "package": "cmd/pipelock-verifier-wasm",
     "role": "v3-verifier",
-    "reason": "Verifies v3 streams and mixed evidence folders in the browser.",
+    "reason": "Verifies v3 streams and mixed evidence folders in the browser. Its witness export checks version 1 and version 2 v3 witnesses over explicit files. Legacy, group, and directory witness checks require the native verifier.",
     "test": "internal/evidence/readerinventory:TestBrowserVerifierBuildsForWasm"
   },
   {
@@ -286,6 +286,18 @@
     "role": "v3-verifier",
     "reason": "Routes common verifier CLI options to v3 verification.",
     "test": "TestRunReportsVerifierOutcome"
+  },
+  {
+    "package": "internal/receipt/witness",
+    "role": "v3-verifier",
+    "reason": "Verifies exact closed v3 histories, automatic v3 and standalone legacy heads, and automatic signed legacy group close and recovery transition statements using independently pinned keys. Automatic sidecars are inventoried separately from receipt files.",
+    "test": "TestWitnessExactBytesAndPins"
+  },
+  {
+    "package": "internal/receipt/witness/command",
+    "role": "v3-verifier",
+    "reason": "Runs the detached witness workflow for both native CLIs.",
+    "test": "cmd/pipelock-verifier:TestDetachedWitnessCLI"
   },
   {
     "package": "internal/recorder",

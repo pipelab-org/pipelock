@@ -1550,6 +1550,10 @@ Key-free evidence capture:
 					FileMode:           cfg.FlightRecorder.FileMode,
 					RawEscrow:          cfg.FlightRecorder.RawEscrow,
 					EscrowPublicKey:    cfg.FlightRecorder.EscrowPublicKey,
+					OnWitnessError: func(err error) {
+						mcpMetrics.RecordEvidenceWitnessFailure(config.ReceiptFormatLegacy)
+						logReceiptWitnessError(auditLogger, err)
+					},
 				}
 
 				if cfg.FlightRecorder.SigningKeyPath != "" {
@@ -1664,6 +1668,10 @@ Key-free evidence capture:
 							surfaces:           surfaces,
 							onFatalError:       setRequiredHeartbeatErr,
 							onDelayedSyncError: func(err error) { logDelayedReceiptSync(auditLogger, err) },
+							onWitnessError: func(err error) {
+								mcpMetrics.RecordEvidenceWitnessFailure(config.ReceiptFormatV3)
+								logReceiptWitnessError(auditLogger, err)
+							},
 						})
 					if err != nil {
 						return fmt.Errorf("open v3 receipt writer: %w", err)

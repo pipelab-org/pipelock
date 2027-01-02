@@ -325,6 +325,10 @@ func (m *Metrics) registerEvidenceMetrics(reg *prometheus.Registry) {
 		Name:      "fsync_errors_total",
 		Help:      "Per-action durability confirmation failures, labeled by whether fail-closed receipt gating was active.",
 	}, []string{"gated"})
+	m.evidenceWitnessFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "pipelock", Subsystem: "evidence", Name: "witness_failures_total",
+		Help: "Automatic receipt witness failures reported by format.",
+	}, []string{"format"})
 	m.evidenceAELRequirements = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "pipelock",
 		Subsystem: "evidence",
@@ -381,6 +385,7 @@ func (m *Metrics) registerEvidenceMetrics(reg *prometheus.Registry) {
 		m.evidenceLastAnchorTimestamp,
 		m.evidenceAnchoredFinalSeq,
 		m.evidenceFsyncErrors,
+		m.evidenceWitnessFailures,
 		m.evidenceAELRequirements,
 		m.evidenceSelfAuditOK,
 		m.evidenceSelfAuditFailures,
@@ -390,6 +395,14 @@ func (m *Metrics) registerEvidenceMetrics(reg *prometheus.Registry) {
 		m.evidenceAutoAnchorFailures,
 		m.evidenceCollector,
 	)
+}
+
+// RecordEvidenceWitnessFailure counts best-effort witness failures separately
+// from the durability and enforcement counters.
+func (m *Metrics) RecordEvidenceWitnessFailure(format string) {
+	if m != nil && m.evidenceWitnessFailures != nil {
+		m.evidenceWitnessFailures.WithLabelValues(format).Inc()
+	}
 }
 
 func (m *Metrics) RecordEvidenceSequenceGap(source string) {

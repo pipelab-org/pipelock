@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +43,9 @@ from .wire import (
 _PROFILE_NAME = re.compile(r"\.receipt-v([0-9]+)\.jsonl\Z")
 _STREAM_NAME = re.compile(r"([0-9a-f]{32})-([0-9]{16})\.receipt-v3\.jsonl")
 _INVENTORY_NAME = re.compile(r"receipt-v3-cutover-([0-9a-f]{64})\.json")
+_RECEIPT_WITNESS_NAME = re.compile(
+    r"receipt-witness-(?:legacy|v3|group)-[0-9a-f]{64}\.json"
+)
 _PREFIX = "VALID PREFIX, END UNPROVEN"
 
 
@@ -196,7 +199,8 @@ def _discover(
                 or _INVENTORY_NAME.fullmatch(child.name)
                 or legacy_candidate(child.name)
             ):
-                ignored += 1
+                if not _RECEIPT_WITNESS_NAME.fullmatch(child.name):
+                    ignored += 1
                 continue
             if child.is_symlink() or not child.is_file():
                 raise ValueError(f"evidence path is not a regular file: {child}")
@@ -858,6 +862,14 @@ def verify_paths(
     Input and usage errors raise OSError or ValueError. Evidence failures are
     represented by findings and a verification exit code in the documents.
     """
+    return _verify_paths(paths, options)
+
+
+def _verify_paths(
+    paths: Iterable[str | Path],
+    options: Options | None,
+    inspect: Callable[[Verification], None] | None = None,
+) -> tuple[Document, Document]:
     options = options or Options()
     inputs = [Path(path) for path in paths]
     options.validate(inputs)
@@ -900,5 +912,7 @@ def verify_paths(
             )
         if not files and not v.result["findings"]:
             v.add("NO_EVIDENCE")
-    _finish(v.result, options)
+        _finish(v.result, options)
+        if inspect is not None:
+            inspect(v)
     return v.result, projection(v.result)

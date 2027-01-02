@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -259,6 +260,8 @@ type egressEvidenceManager struct {
 	fileMode              os.FileMode
 	redact                bool
 	signCheckpoints       bool
+	witnessKeyPath        string
+	checkpointInterval    int
 	maxEntries            int
 	maxDecisions          int
 	evidenceHealthEnabled bool
@@ -445,6 +448,8 @@ func newScopedEgressEvidenceManager(
 		fileMode:              cfg.FlightRecorder.FileMode,
 		redact:                cfg.FlightRecorder.Redact,
 		signCheckpoints:       cfg.FlightRecorder.SignCheckpoints,
+		witnessKeyPath:        cfg.FlightRecorder.WitnessKeyPath,
+		checkpointInterval:    cfg.FlightRecorder.CheckpointInterval,
 		maxEntries:            cfg.FlightRecorder.MaxEntriesPerFile,
 		maxDecisions:          egressMaxDecisions,
 		evidenceHealthEnabled: cfg.FlightRecorder.EvidenceHealthEnabled(),
@@ -582,6 +587,11 @@ func (m *egressEvidenceManager) isSiteEnabled(cfg *config.Config, siteID egresse
 	return reverseProxySiteEnabled(cfg, siteID)
 }
 
+func (m *egressEvidenceManager) reportWitnessError(err error) {
+	m.metrics.RecordEvidenceWitnessFailure(config.ReceiptFormatLegacy)
+	slog.Error("automatic egress evidence witness failed", "error", err)
+}
+
 func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.Scanner, scopeGen uint64) (*egressGeneration, error) {
 	if cfg == nil || sc == nil {
 		return nil, errors.New("egress evidence: missing config or scanner")
@@ -599,13 +609,16 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		return nil, fmt.Errorf("egress evidence registry: %w", err)
 	}
 	recCfg := recorder.Config{
-		Enabled:           true,
-		Dir:               m.recDir,
-		Redact:            m.redact,
-		SignCheckpoints:   m.signCheckpoints,
-		MaxEntriesPerFile: m.maxEntries,
-		FileMode:          m.fileMode,
-		AppendLockWait:    egressLockWait(cfg.FlightRecorder.RequireReceipts),
+		Enabled:            true,
+		Dir:                m.recDir,
+		Redact:             m.redact,
+		SignCheckpoints:    m.signCheckpoints,
+		CheckpointInterval: m.checkpointInterval,
+		WitnessKeyPath:     m.witnessKeyPath,
+		OnWitnessError:     m.reportWitnessError,
+		MaxEntriesPerFile:  m.maxEntries,
+		FileMode:           m.fileMode,
+		AppendLockWait:     egressLockWait(cfg.FlightRecorder.RequireReceipts),
 	}
 	rec, err := recorder.NewWithScanner(recCfg, sc, m.privKey)
 	if err != nil {

@@ -4,7 +4,6 @@
 package setup
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -23,17 +22,17 @@ const (
 
 var initUserConfigDir = os.UserConfigDir
 
-// checkInitSigningKeyOrigin authorizes the decoded key before init writes any
+// checkInitSigningKeyOrigin authorizes a key by its public half before init writes any
 // files. A project folder can contain a key that somebody else knows.
 //
 // It trusts the user's own config directory, for the default key and for the
 // record of keys init made. Whoever can write there can already replace the
 // default config and its key, so a record grants them nothing new.
-func checkInitSigningKeyOrigin(keyPath string, key ed25519.PrivateKey, reuse bool) error {
+func checkInitSigningKeyOrigin(keyPath string, pub []byte, reuse bool) error {
 	if reuse || initKeyInUserConfig(keyPath) {
 		return nil
 	}
-	record, err := initSigningKeyRecord(key)
+	record, err := initSigningKeyRecord(pub)
 	if err == nil {
 		if _, err = os.Stat(record); err == nil {
 			return nil
@@ -51,8 +50,8 @@ func checkInitSigningKeyOrigin(keyPath string, key ed25519.PrivateKey, reuse boo
 // rememberInitSigningKey records the key's fingerprint in the user's own
 // config directory, so a rerun recognizes it wherever the config lives. The
 // file is empty; its name is the record.
-func rememberInitSigningKey(key ed25519.PrivateKey) error {
-	record, err := initSigningKeyRecord(key)
+func rememberInitSigningKey(pub []byte) error {
+	record, err := initSigningKeyRecord(pub)
 	if err != nil {
 		return err
 	}
@@ -64,11 +63,7 @@ func rememberInitSigningKey(key ed25519.PrivateKey) error {
 
 // initSigningKeyRecord names the record by a hash of the public key, so it
 // holds nothing secret and a moved project keeps its key.
-func initSigningKeyRecord(key ed25519.PrivateKey) (string, error) {
-	pub, ok := key.Public().(ed25519.PublicKey)
-	if !ok {
-		return "", errors.New("signing key has no Ed25519 public key")
-	}
+func initSigningKeyRecord(pub []byte) (string, error) {
 	dir, err := initUserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("finding the user config directory: %w", err)
@@ -77,7 +72,7 @@ func initSigningKeyRecord(key ed25519.PrivateKey) (string, error) {
 	return filepath.Join(dir, defaultConfigSubdir, initSigningKeysDir, hex.EncodeToString(sum[:])), nil
 }
 
-// initKeyInUserConfig reports whether the key is in init's default location,
+// initKeyInUserConfig reports whether the key is in init's default key folder,
 // the user's own config directory. No project supplies files there, and keys
 // made before records existed must keep working.
 func initKeyInUserConfig(keyPath string) bool {
@@ -86,6 +81,9 @@ func initKeyInUserConfig(keyPath string) bool {
 		return false
 	}
 	_, want := flightRecorderInitPaths(filepath.Join(dir, defaultConfigSubdir, "pipelock.yaml"))
+	if filepath.Base(keyPath) == initWitnessKeyName {
+		want = witnessInitKeyPath(want)
+	}
 	same, err := cliutil.SamePathIdentity(keyPath, want)
 	return err == nil && same
 }

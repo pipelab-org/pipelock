@@ -10,3 +10,5 @@ export { canonicalV3 } from "./v3/result.js";
 export type { V3Projection, V3Result } from "./v3/result.js";
 export { verifyV3Paths } from "./v3/verify.js";
 export type { VerifyV3Report } from "./v3/verify.js";
+export { verifyV3Witness } from "./v3/witness.js";
+export type { V3WitnessReport } from "./v3/witness.js";

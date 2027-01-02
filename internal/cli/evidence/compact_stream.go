@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	legacyreceipt "github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -75,6 +76,12 @@ func compactStreamNames(location recorder.EvidenceLocation, session string) ([]s
 		}
 		if strings.HasSuffix(entry.Name(), ".raw.enc") {
 			return nil, fmt.Errorf("refuse raw escrow sidecar %q during compaction; sidecar-preserving compaction is not implemented", entry.Name())
+		}
+		if entry.Name() == evidencewitness.Filename(evidencewitness.Legacy, session) {
+			if !entry.Type().IsRegular() {
+				return nil, fmt.Errorf("refuse irregular receipt witness %q", entry.Name())
+			}
+			continue
 		}
 		if entry.Name() == recorder.AppendLockFileName || entry.Name() == recorder.DirectoryLockFileName {
 			info, err := entry.Info()

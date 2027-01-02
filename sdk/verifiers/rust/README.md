@@ -136,6 +136,20 @@ Set `Options::directory` when passing a directory. The returned
 `VerificationResult` provides `json()`, `projection()`, and `exit_code()`.
 `v3::claims_input` exposes the same detector as `v3 --claims`.
 
+### Detached receipt witnesses
+
+```bash
+pipelock-verifier-rs v3 --key "$PUBLIC_KEY_HEX" \
+  --witness witness.json --witness-key witness.pub 00000000000000000000000000000000-0000000000000000.receipt-v3.jsonl
+```
+
+Use independently obtained pins. Repeat `--witness-key` for rotation. Library
+callers can use `pipelock_verifier_rs::v3::verify_witness`. A result with
+`witness: verified` and exit 0 covers the exact closed v3 files for version 1
+or one v3 stream position for version 2. Keep files in signing order for
+version 1. Use the native verifier for legacy chains, group witnesses,
+and whole-directory checks. Those requests exit 3 in this reader.
+
 ## Receipt-chain endpoints
 
 Receipt-chain CLI verification returns 0 only when integrity verifies and the end is proven for the declared scope. A valid open prefix returns 3 with `VALID PREFIX, END UNPROVEN`. Invalid evidence returns 1. `--allow-prefix` returns 0 for that prefix while preserving the label and JSON status; it never accepts a broken chain or a mismatching pin.

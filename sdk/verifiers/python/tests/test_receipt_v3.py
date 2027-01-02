@@ -653,3 +653,28 @@ def test_hold_cardinality_does_not_fill_decision_index(monkeypatch):
     assert not future and not full
     assert db.execute("SELECT count(*) FROM hold_owners").fetchone()[0] == 2
     db.close()
+
+
+def test_receipt_head_witness_sidecars_not_counted_as_ignored(tmp_path) -> None:
+    import json
+    from pathlib import Path
+    from pipelock_aarp_verify.v3 import Options, verify_paths
+
+    fixture_dir = Path(__file__).resolve().parents[3] / "conformance" / "testdata" / "v3" / "g01-explicit-v3"
+    req = json.loads((fixture_dir / "request.json").read_text(encoding="utf-8"))
+
+    hex64 = "0123456789abcdef" * 4
+    for kind in ("legacy", "v3", "group"):
+        (tmp_path / f"receipt-witness-{kind}-{hex64}.json").write_text("{}", encoding="utf-8")
+
+    res, _ = verify_paths([str(tmp_path)], Options(directory=True, keys=[req["keys"][0]]))
+    assert res["ignored_files"] == 0, f"valid witness sidecars counted as ignored: {res}"
+
+    for near_miss in (
+        f"receipt-witness-other-{hex64}.json",
+        "receipt-witness-v3-short.json",
+        f"receipt-witness-v3-{hex64}.txt",
+    ):
+        (tmp_path / near_miss).write_text("{}", encoding="utf-8")
+    res_after, _ = verify_paths([str(tmp_path)], Options(directory=True, keys=[req["keys"][0]]))
+    assert res_after["ignored_files"] == 3, f"near-miss sidecars not counted as ignored: {res_after}"

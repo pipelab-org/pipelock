@@ -33,6 +33,7 @@ func TestInstallWritePathsPrivateMaterialOutsideEvidence(t *testing.T) {
 		{"commitment_keyring", "evidence_provenance.commitment_keyring_path", func(cfg *config.Config, path string) {
 			cfg.EvidenceProvenance.CommitmentKeyringPath = path
 		}},
+		{"receipt_witness_key", "flight_recorder.witness_key_path", func(cfg *config.Config, path string) { cfg.FlightRecorder.WitnessKeyPath = path }},
 		{"conductor_client_key", "conductor.client_key_path", func(cfg *config.Config, path string) { cfg.Conductor.ClientKeyPath = path }},
 		{"learn_capture_dir", "learn.capture_dir", func(cfg *config.Config, path string) { cfg.Learn.CaptureDir = path }},
 	} {

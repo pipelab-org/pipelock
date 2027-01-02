@@ -166,6 +166,8 @@ func prepareOracleEnterprise(t *testing.T) string {
 }
 
 var oraclePathExclusions = map[string]string{
+	"evidence witness sign":                   "exercised with its own signing key by TestDetachedWitnessCLI",
+	"evidence witness verify":                 "requires a detached witness as exercised by TestDetachedWitnessCLI",
 	"evidence decrypt-escrow":                 "opens one encrypted sidecar and never reads receipts",
 	"adaptive":                                "uses the configured adaptive enforcement API",
 	"adaptive flush":                          "flushes adaptive enforcement state through the configured API",

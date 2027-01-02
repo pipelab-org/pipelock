@@ -12,6 +12,7 @@ from pathlib import Path
 from ..input_file import _open_regular_input
 from .verify import Options, claims_input, verify_paths
 from .wire import canonical
+from .witness import verify_witness
 
 
 class _Parser(argparse.ArgumentParser):
@@ -32,9 +33,37 @@ def run(argv: list[str]) -> int:
     parser.add_argument("--format", choices=("v3",))
     parser.add_argument("--output", choices=("result", "projection"))
     parser.add_argument("--claims", action="store_true")
+    parser.add_argument("--witness", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--witness-key", action="append", default=[], type=Path, help=argparse.SUPPRESS
+    )
     parser.add_argument("paths", nargs="*", type=Path)
     try:
         args = parser.parse_intermixed_args(argv)
+        if args.witness is not None or args.witness_key:
+            if len(args.key) != 1 or any(
+                (
+                    args.claims,
+                    args.allow_unpinned,
+                    args.allow_prefix,
+                    args.accept_discontinuity,
+                    args.allow_partial_history,
+                    args.expect_lineage,
+                    args.expect_head,
+                    args.expect_seq,
+                    args.format,
+                    args.output == "projection",
+                )
+            ):
+                raise ValueError(
+                    "witness verification requires exactly one receipt pin "
+                    "and its own verification options"
+                )
+            result = verify_witness(
+                args.paths, args.key[0], args.witness, args.witness_key
+            )
+            sys.stdout.write(canonical(result).decode("utf-8") + "\n")
+            return result["exit_code"]
         if args.claims:
             if len(args.paths) != 1 or any(
                 (

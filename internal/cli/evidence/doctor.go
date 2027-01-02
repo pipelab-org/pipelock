@@ -30,6 +30,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/witness"
+	witnesscmd "github.com/luckyPipewrench/pipelock/internal/receipt/witness/command"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
@@ -260,6 +263,7 @@ type evidenceDoctor struct {
 
 func doctorCmd() *cobra.Command {
 	var prometheusTextfile string
+	var receiptPins, witnessPins []string
 	cmd := &cobra.Command{
 		Use:   "doctor DIR",
 		Short: "Detect structural damage in a flight-recorder evidence directory",
@@ -290,6 +294,9 @@ the damage stays a finding and the doctor still exits nonzero. A seal records
 what Pipelock observed; it does not prove the damage was accidental.`,
 		Args: cobra.ExactArgs(1),
 		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
+			if len(receiptPins) > 0 || len(witnessPins) > 0 {
+				return runWitnessDoctor(cmd, args[0], receiptPins, witnessPins)
+			}
 			report, err := runEvidenceDoctor(args[0])
 			if err != nil {
 				if writeErr := writeEvidenceCorpusMetric(prometheusTextfile, false); writeErr != nil {
@@ -317,7 +324,29 @@ what Pipelock observed; it does not prove the damage was accidental.`,
 		}),
 	}
 	cmd.Flags().StringVar(&prometheusTextfile, "prometheus-textfile", "", "write the corpus-integrity result in Prometheus textfile format")
+	cmd.Flags().StringArrayVar(&receiptPins, "receipt-key", nil, "with --witness-key, check automatic witness coverage using this pinned Ed25519 public key (repeatable)")
+	cmd.Flags().StringArrayVar(&witnessPins, "witness-key", nil, "with --receipt-key, check automatic witness coverage using this pinned ML-DSA-87 public key file (repeatable)")
+	cmd.MarkFlagsRequiredTogether("receipt-key", "witness-key")
+	cmd.MarkFlagsMutuallyExclusive("witness-key", "prometheus-textfile")
 	return cmd
+}
+
+func runWitnessDoctor(cmd *cobra.Command, dir string, receiptPins, witnessPins []string) error {
+	keys, err := v3.DecodeKeys(receiptPins)
+	if err != nil {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+	}
+	for i, path := range witnessPins {
+		witnessPins[i] = cliutil.OperatorPath(path)
+	}
+	report := witness.VerifyDirectory(cmd.Context(), dir, keys, witnessPins)
+	if err := witnesscmd.RenderCoverage(cmd, report); err != nil {
+		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+	}
+	if report.ExitCode != 0 {
+		return cliutil.ExitCodeError(report.ExitCode, errors.New(report.Error))
+	}
+	return nil
 }
 
 // writeEvidenceCorpusMetric publishes the result of a whole-corpus audit for a

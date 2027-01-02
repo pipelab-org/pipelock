@@ -1288,6 +1288,46 @@
       ]
     },
     {
+      "id": "detached-receipt-witness",
+      "name": "Detached receipt witness",
+      "summary": "Checks separately pinned ML-DSA-87 witnesses over exact closed v3 files and automatically published v3 or standalone legacy chain heads.",
+      "tier": "Free",
+      "visibility": "operator",
+      "gate": {
+        "kind": "free"
+      },
+      "implementation": {
+        "file": "internal/receipt/witness/witness.go",
+        "symbol": "Verify"
+      },
+      "operator_entry_point": {
+        "kind": "command",
+        "value": "pipelock evidence witness verify",
+        "source": {
+          "file": "internal/receipt/witness/command/command.go",
+          "symbol": "VerifyCmd"
+        }
+      },
+      "surface_coverage": [
+        {
+          "kind": "command",
+          "value": "pipelock evidence witness sign"
+        },
+        {
+          "kind": "command",
+          "value": "pipelock signing key generate-witness"
+        },
+        {
+          "kind": "command",
+          "value": "pipelock-verifier witness"
+        }
+      ],
+      "availability": {
+        "scope": "deployment_dependent",
+        "qualifier": "Automatic signing supports v3 streams, standalone legacy chains, and signed legacy group closes and recovery transitions. Verification requires independently pinned receipt and witness keys and provides no trusted time or proof that every event was recorded."
+      }
+    },
+    {
       "id": "verdict-explanations",
       "name": "Verdict explanations",
       "summary": "Explains a URL, command, tool, or file verdict and names the configuration that controls it.",

@@ -418,11 +418,16 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 		RetentionDays:      cfg.FlightRecorder.RetentionDays,
 		Redact:             cfg.FlightRecorder.Redact,
 		SignCheckpoints:    cfg.FlightRecorder.SignCheckpoints,
-		MaxEntriesPerFile:  cfg.FlightRecorder.MaxEntriesPerFile,
-		FileMode:           cfg.FlightRecorder.FileMode,
-		RawEscrow:          cfg.FlightRecorder.RawEscrow,
-		EscrowPublicKey:    cfg.FlightRecorder.EscrowPublicKey,
-		Metrics:            m,
+		WitnessKeyPath:     cfg.FlightRecorder.WitnessKeyPath,
+		OnWitnessError: func(err error) {
+			m.RecordEvidenceWitnessFailure(config.ReceiptFormatLegacy)
+			_, _ = fmt.Fprintln(stderr, "automatic receipt witness failed:", err)
+		},
+		MaxEntriesPerFile: cfg.FlightRecorder.MaxEntriesPerFile,
+		FileMode:          cfg.FlightRecorder.FileMode,
+		RawEscrow:         cfg.FlightRecorder.RawEscrow,
+		EscrowPublicKey:   cfg.FlightRecorder.EscrowPublicKey,
+		Metrics:           m,
 	}
 	var privateKey ed25519.PrivateKey
 	if cfg.FlightRecorder.SigningKeyPath != "" {

@@ -417,14 +417,15 @@ func (e *Emitter) linkPredecessor() {
 		return
 	}
 	req := linkRequest{
-		dir:        filepath.Clean(e.recorder.Dir()),
-		base:       base,
-		self:       e.session,
-		privKey:    e.privKey,
-		now:        e.now(),
-		notice:     e.notices,
-		signerKeys: append(slices.Clone(e.priorSignerKeys), hex.EncodeToString(e.privKey.Public().(ed25519.PublicKey))),
-		onRecovery: func(s *RecoverySeal) { e.recoverySeal = s },
+		dir:                  filepath.Clean(e.recorder.Dir()),
+		base:                 base,
+		self:                 e.session,
+		privKey:              e.privKey,
+		now:                  e.now(),
+		notice:               e.notices,
+		signerKeys:           append(slices.Clone(e.priorSignerKeys), hex.EncodeToString(e.privKey.Public().(ed25519.PublicKey))),
+		onRecovery:           func(s *RecoverySeal) { e.recoverySeal = s },
+		onRecoveryCheckpoint: e.recorder.WitnessRecoveredCheckpoint,
 	}
 	if predecessor != "" {
 		seal, err := publishRecoverySeal(req, predecessor)

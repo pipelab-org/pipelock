@@ -458,6 +458,14 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	if prior, next := old.FlightRecorder.ReceiptFormat, updated.FlightRecorder.ReceiptFormat; prior != "" && next != "" && prior != next {
 		warnings = append(warnings, advisoryReloadWarning("flight_recorder.receipt_format", "Changing receipt format requires a restart"))
 	}
+	if prior, next := old.FlightRecorder.WitnessKeyPath, updated.FlightRecorder.WitnessKeyPath; prior != next {
+		const field = "flight_recorder.witness_key_path"
+		if prior != "" && next == "" {
+			warnings = append(warnings, ReloadWarning{Field: field, Message: "Automatic receipt witnessing removed; restart required"})
+		} else {
+			warnings = append(warnings, advisoryReloadWarning(field, "Changing the automatic receipt witness key requires a restart"))
+		}
+	}
 	if prior, next := old.FlightRecorder.EscrowPublicKey, updated.FlightRecorder.EscrowPublicKey; prior != next {
 		warnings = append(warnings, advisoryReloadWarning("flight_recorder.escrow_public_key", EscrowKeyReloadMessage(prior, next)))
 	}

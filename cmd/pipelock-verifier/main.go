@@ -40,6 +40,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	witnesscmd "github.com/luckyPipewrench/pipelock/internal/receipt/witness/command"
 )
 
 const exitUsage = 64
@@ -97,6 +98,9 @@ CI runner, an auditor's laptop, or an isolated environment.`,
 	root.AddCommand(newAARPCmd())
 	root.AddCommand(newVerifyRunCmd())
 	root.AddCommand(newV3Cmd())
+	witness := &cobra.Command{Use: "witness", Short: "Check detached v3 receipt witnesses"}
+	witness.AddCommand(witnesscmd.VerifyCmd())
+	root.AddCommand(witness)
 
 	return root
 }

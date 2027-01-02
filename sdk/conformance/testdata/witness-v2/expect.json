@@ -1,0 +1,329 @@
+[
+  {
+    "witness": "prefix.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 0
+  },
+  {
+    "witness": "closed.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 0
+  },
+  {
+    "witness": "unsealed.json",
+    "inputs": [
+      "../v3/g04-accepted-gap-closed-successor/11111111111111111111111111111111-0000000000000000.receipt-v3.jsonl",
+      "../v3/g04-accepted-gap-closed-successor/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 0
+  },
+  {
+    "witness": "wrong-pin.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "second.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "second-pin.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub",
+      "second.pub"
+    ],
+    "exit_code": 0
+  },
+  {
+    "witness": "wrong-context.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "altered-head.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "wrong-record.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "wrong-end.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "shortened.json",
+    "inputs": [
+      "short/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "changed-record.json",
+    "inputs": [
+      "changed/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "without-successor.json",
+    "inputs": [
+      "../v3/g04-accepted-gap-closed-successor/11111111111111111111111111111111-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "duplicate.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "case-folded.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "extra-member.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "missing-sequence.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "null-sequence.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "fractional-sequence.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "negative-zero-sequence.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "padded-line.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "extra-base64-padding.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "noncanonical-base64.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "unknown-version.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 3
+  },
+  {
+    "witness": "large-version.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 3
+  },
+  {
+    "witness": "out-of-range-version.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "unknown-kind.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "unknown-format.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 3
+  },
+  {
+    "witness": "oversized.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub"
+    ],
+    "exit_code": 1
+  },
+  {
+    "witness": "empty-pins.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [],
+    "exit_code": 2
+  },
+  {
+    "witness": "invalid-second-pin.json",
+    "inputs": [
+      "../v3/g05-writer-rollover/22222222222222222222222222222222-0000000000000000.receipt-v3.jsonl",
+      "../v3/g05-writer-rollover/33333333333333333333333333333333-0000000000000000.receipt-v3.jsonl"
+    ],
+    "witness_keys": [
+      "first.pub",
+      "invalid.pub"
+    ],
+    "exit_code": 2
+  }
+]

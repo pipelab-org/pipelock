@@ -68,6 +68,7 @@ const receiptOperationalDirectory = "operational"
 // without duplicating the full-directory shard probe, and opens the recorder.
 func openRuntimeRecorder(cfg *config.Config, recCfg recorder.Config, sc *scanner.Scanner, privKey ed25519.PrivateKey) (*recorder.Recorder, bool, error) {
 	fr := cfg.FlightRecorder
+	recCfg.WitnessKeyPath = fr.WitnessKeyPath
 	if fr.RequireReceipts {
 		if platformErr := requiredStorageSupport(); platformErr != nil {
 			selected, err := receiptV3Selected(cfg)
@@ -141,6 +142,7 @@ type runtimeReceiptStreamOptions struct {
 	surfaces           []string
 	onFatalError       func(error)
 	onDelayedSyncError func(error)
+	onWitnessError     func(error)
 }
 
 type runtimeReceiptV3Opener func(context.Context, *config.Config, ed25519.PrivateKey, *recorder.Recorder, posturebinding.Result, runtimeReceiptStreamOptions) (*v3.StreamWriter, error)
@@ -180,11 +182,18 @@ func openRuntimeReceiptV3(ctx context.Context, cfg *config.Config, key ed25519.P
 		CleanCache:   cache,
 		Heartbeat:    time.Duration(fr.HeartbeatIntervalSecondsForReceipt()) * time.Second,
 		OnFatalError: opts.onFatalError, OnDelayedSyncError: opts.onDelayedSyncError,
+		WitnessKeyPath: fr.WitnessKeyPath, OnWitnessError: opts.onWitnessError,
 		Coverage: v3.Coverage{
 			ReceiptsRequired: fr.RequireReceipts, ContentScan: fr.Redact, Surfaces: opts.surfaces,
 			RedactionRuleset: v3.Ruleset{ID: rules.RedactionRulesetID, Version: rules.RedactionRulesetVersion, Hash: rules.RedactionRulesetHash},
 		},
 	})
+}
+
+func logReceiptWitnessError(logger *audit.Logger, err error) {
+	if logger != nil {
+		logger.LogError(audit.NewMethodLogContext("RECEIPT"), fmt.Errorf("automatic receipt witness failed: %w", err))
+	}
 }
 
 func logDelayedReceiptSync(logger *audit.Logger, err error) {

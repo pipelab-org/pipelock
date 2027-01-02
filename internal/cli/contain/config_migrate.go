@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -760,7 +762,10 @@ func migrateDirectFiles(ctx *configMigrationContext, mapping *yaml.Node) error {
 			return err
 		}
 	}
-	if err := migrateScalarFile(ctx, mapping, []string{"mediation_envelope", "signing_key_path"}, filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key"), modePinSecret); err != nil {
+	if err := migrateMediationEnvelopeSigningKey(ctx, mapping); err != nil {
+		return err
+	}
+	if err := migrateFlightRecorderWitnessKey(ctx, mapping); err != nil {
 		return err
 	}
 	if err := migrateScalarFile(ctx, mapping, []string{"mcp_binary_integrity", "manifest_path"}, filepath.Join(env.configDir, "integrity", "manifest.json"), modeConfigSecret); err != nil {
@@ -770,6 +775,178 @@ func migrateDirectFiles(ctx *configMigrationContext, mapping *yaml.Node) error {
 		return err
 	}
 	return migrateSaltSource(ctx, mapping)
+}
+
+func migrateMediationEnvelopeSigningKey(ctx *configMigrationContext, root *yaml.Node) error {
+	const field = "mediation_envelope.signing_key_path"
+	path := []string{"mediation_envelope", "signing_key_path"}
+	dest := filepath.Join(ctx.env.configDir, "keys", "mediation-envelope-signing.key")
+	n := getMappingPath(root, path)
+	if n == nil || n.Kind != yaml.ScalarNode || strings.TrimSpace(n.Value) == "" {
+		return nil
+	}
+	src, ok := ctx.resolveMigratablePath(n.Value)
+	if ctx.preview {
+		if !ok {
+			if configuredPathIsRelative(n.Value) {
+				effective, err := retainedServiceKeyPath(ctx, n.Value, "signing key")
+				if err != nil {
+					return fmt.Errorf("migrate %s: %w", field, err)
+				}
+				n.Value = effective
+				_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s uses the managed directory. The preview cannot validate that key.\n", field)
+				return nil
+			}
+			_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s keeps its configured path. Relative paths use the managed directory.\n", field)
+			return nil
+		}
+		ctx.previewCopy(field, src)
+		return nil
+	}
+	if !ok {
+		if !mediationEnvelopeSignEnabled(root) {
+			return nil
+		}
+		return validateRetainedKeyFile(ctx, n, field, "signing key", func(effective string) error {
+			_, err := signing.LoadPrivateKeyFile(effective)
+			return err
+		})
+	}
+	if err := copyConfigFile(ctx, src, dest, modePinSecret); err != nil {
+		return fmt.Errorf("migrate %s: %w", field, err)
+	}
+	if _, err := signing.LoadPrivateKeyFile(dest); err != nil {
+		return fmt.Errorf("migrate %s: validate migrated signing key %s: %w", field, dest, err)
+	}
+	n.Value = dest
+	return nil
+}
+
+func migrateFlightRecorderWitnessKey(ctx *configMigrationContext, root *yaml.Node) error {
+	const field = "flight_recorder.witness_key_path"
+	path := []string{"flight_recorder", "witness_key_path"}
+	dest := filepath.Join(ctx.env.configDir, "keys", "receipt-witness.key")
+	n := getMappingPath(root, path)
+	if n == nil || n.Kind != yaml.ScalarNode || strings.TrimSpace(n.Value) == "" {
+		return nil
+	}
+	src, ok := ctx.resolveMigratablePath(n.Value)
+	if ctx.preview {
+		if !ok {
+			// Preview names the file install will check. It does not read it.
+			if configuredPathIsRelative(n.Value) {
+				effective, err := retainedServiceKeyPath(ctx, n.Value, "witness key")
+				if err != nil {
+					return fmt.Errorf("migrate %s: %w", field, err)
+				}
+				n.Value = effective
+				_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s uses the managed directory. The preview cannot validate that key.\n", field)
+				return nil
+			}
+			_, _ = fmt.Fprintf(ctx.env.out, "  [INFO] %s keeps its configured path. Relative paths use the managed directory.\n", field)
+			return nil
+		}
+		ctx.previewCopy(field, src)
+		return nil
+	}
+	if !ok {
+		if !flightRecorderEnabled(root) {
+			return nil
+		}
+		return validateRetainedKeyFile(ctx, n, field, "witness key", func(effective string) error {
+			if err := checkRetainedWitnessKeyOwner(ctx.env, effective); err != nil {
+				return err
+			}
+			_, err := pqsig.LoadKeyFile(effective, evidencewitness.KeyPurpose)
+			return err
+		})
+	}
+	if err := copyConfigFile(ctx, src, dest, modePinSecret); err != nil {
+		return fmt.Errorf("migrate %s: %w", field, err)
+	}
+	if _, err := pqsig.LoadKeyFile(dest, evidencewitness.KeyPurpose); err != nil {
+		return fmt.Errorf("migrate %s: validate migrated witness key %s: %w", field, dest, err)
+	}
+	n.Value = dest
+	return nil
+}
+
+// validateRetainedKeyFile checks a configured key file that migration keeps in
+// place. Absolute paths use the existing key resolver. A relative path resolves
+// against the managed config directory (which the service config uses, not the
+// source file's directory) and is rewritten to that absolute file so the
+// service opens the exact key install validated. Retained files are never
+// modified.
+func validateRetainedKeyFile(ctx *configMigrationContext, n *yaml.Node, field, label string, validate func(string) error) error {
+	effective, err := retainedServiceKeyPath(ctx, n.Value, label)
+	if err != nil {
+		return fmt.Errorf("migrate %s: %w", field, err)
+	}
+	info, err := ctx.env.lstat(effective)
+	if err != nil {
+		return fmt.Errorf("migrate %s: validate %s %s: %w", field, label, effective, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("migrate %s: %s %s is a symlink", field, label, effective)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("migrate %s: %s %s is not a regular file", field, label, effective)
+	}
+	if err := validate(effective); err != nil {
+		return fmt.Errorf("migrate %s: validate %s %s: %w", field, label, effective, err)
+	}
+	if configuredPathIsRelative(n.Value) {
+		n.Value = effective
+	}
+	return nil
+}
+
+func configuredPathIsRelative(raw string) bool {
+	trimmed := strings.TrimSpace(strings.Trim(raw, `"`))
+	return trimmed != "" && !filepath.IsAbs(trimmed) && !strings.HasPrefix(trimmed, "~")
+}
+
+func flightRecorderEnabled(root *yaml.Node) bool {
+	var cfg struct {
+		FlightRecorder struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"flight_recorder"`
+	}
+	if root == nil || root.Decode(&cfg) != nil || cfg.FlightRecorder.Enabled == nil {
+		return true
+	}
+	return *cfg.FlightRecorder.Enabled
+}
+
+func mediationEnvelopeSignEnabled(root *yaml.Node) bool {
+	var cfg struct {
+		MediationEnvelope struct {
+			Sign *bool `yaml:"sign"`
+		} `yaml:"mediation_envelope"`
+	}
+	if root == nil || root.Decode(&cfg) != nil || cfg.MediationEnvelope.Sign == nil {
+		return false
+	}
+	return *cfg.MediationEnvelope.Sign
+}
+
+func retainedServiceKeyPath(ctx *configMigrationContext, raw, label string) (string, error) {
+	trimmed := strings.TrimSpace(strings.Trim(raw, `"`))
+	if trimmed == "" {
+		return "", fmt.Errorf("%s path is empty", label)
+	}
+	if configuredPathIsRelative(trimmed) {
+		dir := filepath.Clean(ctx.env.configDir)
+		if !filepath.IsAbs(dir) {
+			return "", fmt.Errorf("relative %s path has no absolute managed config directory", label)
+		}
+		return filepath.Clean(filepath.Join(dir, trimmed)), nil
+	}
+	resolved := ctx.resolveExistingKeyPath(trimmed)
+	if resolved == "" {
+		return "", fmt.Errorf("cannot resolve %s path %q", label, trimmed)
+	}
+	return resolved, nil
 }
 
 func migrateScalarFile(ctx *configMigrationContext, root *yaml.Node, path []string, dest string, mode os.FileMode) error {
@@ -856,7 +1033,13 @@ func migrateFlightRecorderSigningKey(ctx *configMigrationContext, root *yaml.Nod
 	}
 	src, ok := ctx.resolveMigratablePath(n.Value)
 	if !ok {
-		return nil
+		if !flightRecorderEnabled(root) {
+			return nil
+		}
+		return validateRetainedKeyFile(ctx, n, field, "signing key", func(effective string) error {
+			_, err := signing.LoadPrivateKeyFile(effective)
+			return err
+		})
 	}
 	dest := filepath.Join(ctx.env.configDir, "keys", "flight-recorder-signing.key")
 	if err := copyConfigFile(ctx, src, dest, modePinSecret); err != nil {

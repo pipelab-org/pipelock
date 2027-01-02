@@ -1009,3 +1009,55 @@ key with a repeated `--key`. Because JSONL shards are preserved, this verifies
 every retained writer entry unless an operator has explicitly pruned or moved
 shards. Copy evidence to external storage before manual pruning if you need
 full-history offline verification later.
+
+
+## Automatic receipt witnesses
+
+A witness is a second signature on your receipt history, made with an ML-DSA-87
+key and kept in its own file. Checking for one is up to whoever verifies the
+evidence. Receipts verify without it as before.
+
+A config written by `pipelock init` already has this on. The private key is
+`keys/receipt-witness.key` beside the config, and the public key is the same
+name with `.pub`. `pipelock contain install` copies the private key for its
+service. Move a copy of the public key off the machine, because a check is only
+as good as your own copy of the key. Back up the private key with the receipt
+signing key.
+
+To turn it on for an existing config, make the key and restart:
+
+```bash
+pipelock signing key generate-witness --out /etc/pipelock/keys/receipt-witness.key \
+  > receipt-witness.key.pub
+```
+
+Then set `flight_recorder.witness_key_path` to the private key. The Pipelock
+account must own that file, with mode `0600`. Remove the setting and restart to
+turn witnesses off. Evidence you already have stays valid.
+
+If Pipelock is killed before a standalone legacy chain reaches its first signed
+checkpoint, that chain gets no witness, and a `--directory` check reports it.
+
+V3 streams get witnesses for confirmed prefixes, close and rollover.
+On restart, a verified predecessor can receive a witness. An unsealed
+predecessor remains unsealed. Standalone legacy chains get a witness at
+signed checkpoints, including the final checkpoint on a clean shutdown.
+For a low-volume legacy chain, choose a shorter `checkpoint_interval` if
+you need the coverage to advance after fewer events.
+
+Multi-chain legacy groups get one witness over the signed close manifest
+after clean shutdown. A restart can witness an interrupted predecessor's
+verified positions using the successor's signed transition. The predecessor
+remains unsealed. An active group without a close or a verified successor
+transition has no witness yet.
+
+Run `pipelock evidence witness verify --directory` with independently
+pinned receipt and witness keys to check coverage. The command reports
+which sequences or groups are witnessed. Copy the sidecars with their evidence.
+Offline compaction preserves a standalone chain's witness in both copies.
+It refuses signed groups, so preserve the complete group directory.
+Raw escrow expiry leaves receipt histories and their witnesses in place.
+
+Check audit logs or `pipelock_evidence_witness_failures_total` for background
+failures. Witness production never blocks traffic. See the
+[statement definitions and pinned verification commands](../specs/receipt-v3-witness.md#version-2-automatic-head-statements).

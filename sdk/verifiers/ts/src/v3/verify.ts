@@ -305,6 +305,14 @@ export async function verifyV3Paths(
   paths: readonly string[],
   options: VerifyV3Options = {},
 ): Promise<VerifyV3Report> {
+  return verifyV3PathsWithInspection(paths, options);
+}
+
+export async function verifyV3PathsWithInspection(
+  paths: readonly string[],
+  options: VerifyV3Options,
+  inspect?: (verification: Verification) => void,
+): Promise<VerifyV3Report> {
   const opts: VerifyV3Options = {
     ...options,
     keys: options.keys?.slice(),
@@ -343,6 +351,7 @@ export async function verifyV3Paths(
       throw new Error("legacy-only evidence requires the legacy verification path");
     if (!files.length && !v.result.findings.length) v.add("NO_EVIDENCE");
     const projection = finish(v.result, opts);
+    inspect?.(v);
     return { result: v.result, projection };
   } finally {
     v.store.close();

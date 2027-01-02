@@ -288,8 +288,18 @@ func TestValidateLine(t *testing.T) {
 	if err := ValidateLine(line); err != nil {
 		t.Fatal(err)
 	}
+	// Unicode whitespace must not be trimmed into an accepted envelope line.
+	for _, padding := range []rune{'\u0085', '\u00a0', '\u1680', '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000'} {
+		for _, bad := range []string{string(padding) + line, line + string(padding)} {
+			if err := ValidateLine(bad); !errors.Is(err, ErrSignature) {
+				t.Errorf("Unicode padding %U: %v", padding, err)
+			}
+		}
+	}
 	for name, bad := range map[string]string{
 		"empty": "", "two lines": line + "\n" + line, "space": line + " ", "another type": "x" + line, "short": line[:len(line)-4],
+		"vertical tab prefix": "\v" + line, "vertical tab suffix": line + "\v",
+		"form feed prefix": "\f" + line, "form feed suffix": line + "\f",
 	} {
 		if err := ValidateLine(bad); !errors.Is(err, ErrSignature) {
 			t.Errorf("%s: %v", name, err)

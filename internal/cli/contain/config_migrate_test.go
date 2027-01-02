@@ -5,6 +5,7 @@ package contain
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"gopkg.in/yaml.v3"
 )
@@ -1278,6 +1281,339 @@ flight_recorder:
 	}
 }
 
+// The service account can't read the operator's home, so a witness key left there
+// would stop every witness while install still reported success.
+func TestMigratePipelockConfigForContain_CopiesTheWitnessKey(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	configDir := filepath.Join(home, ".config", "pipelock")
+	signingKey := filepath.Join(configDir, "keys", "flight-recorder-signing.key")
+	mustWriteSigningKey(t, signingKey)
+	witnessKey := filepath.Join(configDir, "keys", "receipt-witness.key")
+	if _, err := pqsig.GenerateKeyFile(witnessKey, evidencewitness.KeyPurpose); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("flight_recorder:\n  enabled: true\n  signing_key_path: " + signingKey + "\n  witness_key_path: " + witnessKey + "\n")
+
+	out, _, err := migratePipelockConfigForContain(env, filepath.Join(configDir, "pipelock.yaml"), data)
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	dest := filepath.Join(env.configDir, "keys", "receipt-witness.key")
+	if !strings.Contains(string(out), "witness_key_path: "+dest) || strings.Contains(string(out), witnessKey) {
+		t.Fatalf("migrated config:\n%s", out)
+	}
+	want, err := pqsig.LoadKeyFile(witnessKey, evidencewitness.KeyPurpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := pqsig.LoadKeyFile(dest, evidencewitness.KeyPurpose)
+	if err != nil {
+		t.Fatalf("the service's copy: %v", err)
+	}
+	if !got.PublicKey().Equal(want.PublicKey()) {
+		t.Error("the service got a different witness key")
+	}
+
+	if err := os.Remove(witnessKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := migratePipelockConfigForContain(env, filepath.Join(configDir, "pipelock.yaml"), data); err == nil || !strings.Contains(err.Error(), "witness_key_path") {
+		t.Errorf("a missing witness key: %v", err)
+	}
+
+	// A damaged or wrong-purpose key must be refused before install reports success.
+	for name, writeBad := range map[string]func(string){
+		"damaged": func(p string) {
+			if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"wrong purpose": func(p string) {
+			if _, err := pqsig.GenerateKeyFile(p, "coverage-cert-signing"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_ = os.Remove(witnessKey)
+			writeBad(witnessKey)
+			_, artifacts, err := migratePipelockConfigForContain(env, filepath.Join(configDir, "pipelock.yaml"), data)
+			if err == nil || !strings.Contains(err.Error(), "witness_key_path") {
+				t.Fatalf("bad witness key accepted: %v", err)
+			}
+			if cleanupErr := cleanupMigratedConfigArtifacts(env, artifacts); cleanupErr != nil {
+				t.Fatalf("rollback migrated artifacts: %v", cleanupErr)
+			}
+			restored, err := pqsig.LoadKeyFile(dest, evidencewitness.KeyPurpose)
+			if err != nil || !restored.PublicKey().Equal(want.PublicKey()) {
+				t.Fatalf("rollback did not restore the prior valid witness key: err=%v", err)
+			}
+		})
+	}
+}
+
+// A configured witness key outside the operator home is kept, not copied.
+// Install still has to load that file for receipt-witness-signing. A relative
+// path is the managed config directory, not the directory of the file being
+// migrated.
+func TestMigratePipelockConfigForContain_ValidatesRetainedWitnessKey(t *testing.T) {
+	env, _, buf := newFakeEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	signingKey := filepath.Join(home, ".config", "pipelock", "keys", "flight-recorder-signing.key")
+	mustWriteSigningKey(t, signingKey)
+	sourceDir := t.TempDir()
+	source := filepath.Join(sourceDir, "pipelock.yaml")
+
+	configWith := func(witness string) []byte {
+		return []byte("flight_recorder:\n  enabled: true\n  signing_key_path: " + signingKey + "\n  witness_key_path: " + witness + "\n")
+	}
+	migrate := func(t *testing.T, witness string) ([]byte, []migratedConfigArtifact, error) {
+		t.Helper()
+		buf.Reset()
+		return migratePipelockConfigForContain(env, source, configWith(witness))
+	}
+
+	t.Run("healthy absolute", func(t *testing.T) {
+		kept := filepath.Join(t.TempDir(), "receipt-witness.key")
+		if _, err := pqsig.GenerateKeyFile(kept, evidencewitness.KeyPurpose); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(filepath.Clean(kept))
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := filepath.Join(env.configDir, "keys", "receipt-witness.key")
+		if err := os.MkdirAll(filepath.Dir(other), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pqsig.GenerateKeyFile(other, evidencewitness.KeyPurpose); err != nil {
+			t.Fatal(err)
+		}
+		otherBefore, err := os.ReadFile(filepath.Clean(other))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _, err := migrate(t, kept)
+		if err != nil {
+			t.Fatalf("retained witness key: %v", err)
+		}
+		if !strings.Contains(string(out), "witness_key_path: "+kept) {
+			t.Fatalf("config path changed:\n%s", out)
+		}
+		after, err := os.ReadFile(filepath.Clean(kept))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Fatal("retained witness key bytes changed")
+		}
+		otherAfter, err := os.ReadFile(filepath.Clean(other))
+		if err != nil || string(otherAfter) != string(otherBefore) {
+			t.Fatalf("managed witness key changed: err=%v", err)
+		}
+		if _, err := pqsig.LoadKeyFile(kept, evidencewitness.KeyPurpose); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("reinstall managed absolute", func(t *testing.T) {
+		managed := filepath.Join(env.configDir, "keys", "receipt-witness.key")
+		if err := os.MkdirAll(filepath.Dir(managed), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(managed)
+		if _, err := pqsig.GenerateKeyFile(managed, evidencewitness.KeyPurpose); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(filepath.Clean(managed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _, err := migrate(t, managed)
+		if err != nil {
+			t.Fatalf("reinstall: %v", err)
+		}
+		if !strings.Contains(string(out), "witness_key_path: "+managed) {
+			t.Fatalf("reinstall rewrote the path:\n%s", out)
+		}
+		after, err := os.ReadFile(filepath.Clean(managed))
+		if err != nil || string(after) != string(before) {
+			t.Fatalf("reinstall rewrote the key: err=%v", err)
+		}
+	})
+
+	t.Run("relative uses the managed directory", func(t *testing.T) {
+		rel := "keys/receipt-witness.key"
+		managed := filepath.Join(env.configDir, rel)
+		_ = os.Remove(managed)
+		sourceKey := filepath.Join(sourceDir, rel)
+		if err := os.MkdirAll(filepath.Dir(sourceKey), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pqsig.GenerateKeyFile(sourceKey, evidencewitness.KeyPurpose); err != nil {
+			t.Fatal(err)
+		}
+		_, artifacts, err := migrate(t, rel)
+		if err == nil || !strings.Contains(err.Error(), "witness_key_path") {
+			t.Fatalf("source-relative witness key accepted: %v", err)
+		}
+		if cleanupErr := cleanupMigratedConfigArtifacts(env, artifacts); cleanupErr != nil {
+			t.Fatal(cleanupErr)
+		}
+		if err := os.MkdirAll(filepath.Dir(managed), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pqsig.GenerateKeyFile(managed, evidencewitness.KeyPurpose); err != nil {
+			t.Fatal(err)
+		}
+		out, _, err := migrate(t, rel)
+		if err != nil {
+			t.Fatalf("managed relative witness key: %v", err)
+		}
+		if !strings.Contains(string(out), "witness_key_path: "+managed) {
+			t.Fatalf("relative path was not the managed file:\n%s", out)
+		}
+		if _, err := os.Stat(sourceKey); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	bad := filepath.Join(t.TempDir(), "receipt-witness.key")
+	if _, err := pqsig.GenerateKeyFile(bad, evidencewitness.KeyPurpose); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		write func(t *testing.T)
+	}{
+		{name: "damaged", write: func(t *testing.T) {
+			if err := os.WriteFile(bad, []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "wrong purpose", write: func(t *testing.T) {
+			_ = os.Remove(bad)
+			if _, err := pqsig.GenerateKeyFile(bad, "coverage-cert-signing"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "missing", write: func(t *testing.T) {
+			if err := os.Remove(bad); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unreadable", write: func(t *testing.T) {
+			_ = os.Remove(bad)
+			if _, err := pqsig.GenerateKeyFile(bad, evidencewitness.KeyPurpose); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(bad, 0o644); err != nil { // #nosec G302 -- the key loader must reject a group-readable witness seed.
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signingDest := filepath.Join(env.configDir, "keys", "flight-recorder-signing.key")
+			_ = os.Remove(signingDest)
+			tc.write(t)
+			before := ""
+			if raw, err := os.ReadFile(filepath.Clean(bad)); err == nil {
+				before = string(raw)
+			}
+			_, artifacts, err := migrate(t, bad)
+			if err == nil || !strings.Contains(err.Error(), "witness_key_path") {
+				t.Fatalf("retained witness key accepted: %v", err)
+			}
+			if cleanupErr := cleanupMigratedConfigArtifacts(env, artifacts); cleanupErr != nil {
+				t.Fatalf("rollback: %v", cleanupErr)
+			}
+			if before != "" {
+				after, readErr := os.ReadFile(filepath.Clean(bad))
+				if readErr != nil || string(after) != before {
+					t.Fatalf("retained file changed: err=%v", readErr)
+				}
+			}
+			if _, statErr := os.Stat(signingDest); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("signing key left after rollback: %v", statErr)
+			}
+		})
+	}
+
+	t.Run("symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink")
+		}
+		target := filepath.Join(t.TempDir(), "target.key")
+		if _, err := pqsig.GenerateKeyFile(target, evidencewitness.KeyPurpose); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(t.TempDir(), "witness.key")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skip("symlink: " + err.Error())
+		}
+		if _, _, err := migrate(t, link); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("symlink witness key: %v", err)
+		}
+	})
+
+	t.Run("preview does not read", func(t *testing.T) {
+		previewKey := filepath.Join(t.TempDir(), "witness.key")
+		if err := os.WriteFile(previewKey, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		buf.Reset()
+		out, err := previewContainWritablePaths(env, source, configWith(previewKey), true)
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		if !strings.Contains(string(out), previewKey) {
+			t.Fatalf("preview rewrote the retained path:\n%s", out)
+		}
+		if !strings.Contains(buf.String(), "[INFO]") || strings.Contains(buf.String(), "{") {
+			t.Fatalf("preview output:\n%s", buf.String())
+		}
+		rel := "keys/receipt-witness.key"
+		managed := filepath.Join(env.configDir, rel)
+		if err := os.MkdirAll(filepath.Dir(managed), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(managed, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		buf.Reset()
+		out, err = previewContainWritablePaths(env, source, configWith(rel), true)
+		if err != nil {
+			t.Fatalf("relative preview: %v", err)
+		}
+		if !strings.Contains(string(out), "witness_key_path: "+managed) {
+			t.Fatalf("relative preview did not name the managed file:\n%s", out)
+		}
+		afterRel, err := os.ReadFile(filepath.Clean(managed))
+		if err != nil || string(afterRel) != "{}\n" {
+			t.Fatalf("relative preview changed the key: %v %q", err, afterRel)
+		}
+		after, err := os.ReadFile(filepath.Clean(previewKey))
+		if err != nil || string(after) != "{}\n" {
+			t.Fatalf("preview changed the key: %v %q", err, after)
+		}
+	})
+}
+
 func mustWriteFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
@@ -1434,4 +1770,231 @@ func TestUndoReplacedMigratedFileRefusesMissingBackup(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Clean(dest)); err != nil || string(got) != "candidate\n" {
 		t.Errorf("undo removed the only remaining file: %q, %v", got, err)
 	}
+}
+
+func mustWriteJSONSigningKey(t *testing.T, path string, purpose signing.KeyPurpose) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	pub, priv, err := signing.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate signing key: %v", err)
+	}
+	body := fmt.Sprintf("{\"schema_version\":1,\"purpose\":%q,\"key_id\":\"test-key\",\"public\":\"%x\",\"private\":\"%x\"}\n", purpose, pub, priv)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write json signing key %s: %v", path, err)
+	}
+}
+
+func TestMigratePipelockConfigForContain_ValidatesRetainedEd25519SigningKeys(t *testing.T) {
+	for _, fieldCase := range []struct {
+		name       string
+		field      string
+		configWith func(path string) []byte
+		preview    bool
+	}{
+		{
+			name:  "flight_recorder.signing_key_path",
+			field: "flight_recorder.signing_key_path",
+			configWith: func(keyPath string) []byte {
+				return []byte("flight_recorder:\n  enabled: true\n  signing_key_path: " + keyPath + "\n")
+			},
+			preview: false,
+		},
+		{
+			name:  "mediation_envelope.signing_key_path",
+			field: "mediation_envelope.signing_key_path",
+			configWith: func(keyPath string) []byte {
+				return []byte("mediation_envelope:\n  enabled: true\n  sign: true\n  signing_key_path: " + keyPath + "\n")
+			},
+			preview: true,
+		},
+	} {
+		t.Run(fieldCase.name, func(t *testing.T) {
+			env, _, buf := newFakeEnv(t)
+			home := t.TempDir()
+			origLookup := env.lookupUser
+			env.lookupUser = func(name string) (*user.User, error) {
+				if name == containInstallOperatorUser {
+					return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+				}
+				return origLookup(name)
+			}
+			sourceDir := t.TempDir()
+			source := filepath.Join(sourceDir, "pipelock.yaml")
+			migrate := func(t *testing.T, keyPath string) ([]byte, []migratedConfigArtifact, error) {
+				t.Helper()
+				buf.Reset()
+				return migratePipelockConfigForContain(env, source, fieldCase.configWith(keyPath))
+			}
+
+			t.Run("healthy versioned absolute", func(t *testing.T) {
+				kept := filepath.Join(t.TempDir(), "signing.key")
+				mustWriteSigningKey(t, kept)
+				before, err := os.ReadFile(filepath.Clean(kept))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, _, err := migrate(t, kept)
+				if err != nil {
+					t.Fatalf("retained versioned key: %v", err)
+				}
+				if !strings.Contains(string(out), "signing_key_path: "+kept) {
+					t.Fatalf("retained path changed:\n%s", out)
+				}
+				after, err := os.ReadFile(filepath.Clean(kept))
+				if err != nil || string(after) != string(before) {
+					t.Fatalf("retained key mutated: err=%v", err)
+				}
+			})
+
+			t.Run("healthy json keyfile absolute", func(t *testing.T) {
+				kept := filepath.Join(t.TempDir(), "signing.json")
+				mustWriteJSONSigningKey(t, kept, signing.PurposeReceiptSigning)
+				before, err := os.ReadFile(filepath.Clean(kept))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, _, err := migrate(t, kept)
+				if err != nil {
+					t.Fatalf("retained JSON keyfile: %v", err)
+				}
+				if !strings.Contains(string(out), "signing_key_path: "+kept) {
+					t.Fatalf("retained path changed:\n%s", out)
+				}
+				after, err := os.ReadFile(filepath.Clean(kept))
+				if err != nil || string(after) != string(before) {
+					t.Fatalf("retained JSON key mutated: err=%v", err)
+				}
+			})
+
+			t.Run("relative uses managed config dir", func(t *testing.T) {
+				rel := filepath.Join("keys", fieldCase.name+"-retained.key")
+				managed := filepath.Join(env.configDir, rel)
+				mustWriteSigningKey(t, managed)
+				out, _, err := migrate(t, rel)
+				if err != nil {
+					t.Fatalf("managed relative key: %v", err)
+				}
+				if !strings.Contains(string(out), "signing_key_path: "+managed) {
+					t.Fatalf("relative path not rewritten to managed dir:\n%s", out)
+				}
+			})
+
+			bad := filepath.Join(t.TempDir(), "bad-signing.key")
+			for _, tc := range []struct {
+				name  string
+				write func(t *testing.T)
+			}{
+				{name: "damaged", write: func(t *testing.T) {
+					if err := os.WriteFile(bad, []byte("not-a-key\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}},
+				{name: "missing", write: func(t *testing.T) {
+					_ = os.Remove(bad)
+				}},
+				{name: "world readable", write: func(t *testing.T) {
+					mustWriteSigningKey(t, bad)
+					if err := os.Chmod(bad, 0o644); err != nil { // #nosec G302 -- loader must reject world-readable private key
+						t.Fatal(err)
+					}
+				}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.name == "world readable" && runtime.GOOS == "windows" {
+						t.Skip("POSIX mode bits")
+					}
+					tc.write(t)
+					before := ""
+					if raw, err := os.ReadFile(filepath.Clean(bad)); err == nil {
+						before = string(raw)
+					}
+					_, artifacts, err := migrate(t, bad)
+					if err == nil || !strings.Contains(err.Error(), fieldCase.field) {
+						t.Fatalf("bad retained key accepted: %v", err)
+					}
+					if cleanupErr := cleanupMigratedConfigArtifacts(env, artifacts); cleanupErr != nil {
+						t.Fatalf("rollback: %v", cleanupErr)
+					}
+					if before != "" {
+						after, readErr := os.ReadFile(filepath.Clean(bad))
+						if readErr != nil || string(after) != before {
+							t.Fatalf("retained file changed: err=%v", readErr)
+						}
+					}
+				})
+			}
+
+			t.Run("symlink", func(t *testing.T) {
+				if runtime.GOOS == "windows" {
+					t.Skip("symlink")
+				}
+				target := filepath.Join(t.TempDir(), "target.key")
+				mustWriteSigningKey(t, target)
+				link := filepath.Join(t.TempDir(), "signing.key")
+				if err := os.Symlink(target, link); err != nil {
+					t.Skip("symlink: " + err.Error())
+				}
+				if _, _, err := migrate(t, link); err == nil || !strings.Contains(err.Error(), "symlink") {
+					t.Fatalf("symlink retained key accepted: %v", err)
+				}
+			})
+
+			t.Run("preview stays metadata-only", func(t *testing.T) {
+				previewKey := filepath.Join(t.TempDir(), "preview-bad.key")
+				if err := os.WriteFile(previewKey, []byte("not-a-key\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				buf.Reset()
+				out, err := previewContainWritablePaths(env, source, fieldCase.configWith(previewKey), true)
+				if err != nil {
+					t.Fatalf("preview: %v", err)
+				}
+				if !strings.Contains(string(out), previewKey) {
+					t.Fatalf("preview rewrote retained path:\n%s", out)
+				}
+				if fieldCase.preview {
+					if !strings.Contains(buf.String(), "[INFO]") || strings.Contains(buf.String(), "not-a-key") {
+						t.Fatalf("preview output:\n%s", buf.String())
+					}
+				} else if strings.Contains(buf.String(), fieldCase.field) {
+					t.Fatalf("recorder signing key should stay absent from preview copy list:\n%s", buf.String())
+				}
+			})
+		})
+	}
+
+	t.Run("mediation_envelope home copy validates key", func(t *testing.T) {
+		env, _, _ := newFakeEnv(t)
+		home := t.TempDir()
+		origLookup := env.lookupUser
+		env.lookupUser = func(name string) (*user.User, error) {
+			if name == containInstallOperatorUser {
+				return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+			}
+			return origLookup(name)
+		}
+		configDir := filepath.Join(home, ".config", "pipelock")
+		keyPath := filepath.Join(configDir, "keys", "envelope.key")
+		mustWriteSigningKey(t, keyPath)
+		cfg := []byte("mediation_envelope:\n  enabled: true\n  sign: true\n  signing_key_path: " + keyPath + "\n")
+		out, _, err := migratePipelockConfigForContain(env, filepath.Join(configDir, "pipelock.yaml"), cfg)
+		if err != nil {
+			t.Fatalf("valid home mediation key: %v", err)
+		}
+		dest := filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key")
+		if !strings.Contains(string(out), "signing_key_path: "+dest) {
+			t.Fatalf("migrated mediation key path:\n%s", out)
+		}
+		if err := os.WriteFile(keyPath, []byte("damaged\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, artifacts, err := migratePipelockConfigForContain(env, filepath.Join(configDir, "pipelock.yaml"), cfg); err == nil || !strings.Contains(err.Error(), "mediation_envelope.signing_key_path") {
+			t.Fatalf("damaged home mediation key accepted: %v", err)
+		} else if cleanupErr := cleanupMigratedConfigArtifacts(env, artifacts); cleanupErr != nil {
+			t.Fatalf("rollback damaged mediation key: %v", cleanupErr)
+		}
+	})
 }

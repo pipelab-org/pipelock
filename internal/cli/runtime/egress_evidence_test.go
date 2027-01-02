@@ -31,7 +31,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/pqsig"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -149,6 +151,15 @@ func TestServerEgressEvidenceLifecycle(t *testing.T) {
 		tmp := t.TempDir()
 		recDir := filepath.Join(tmp, "recorder")
 		keyPath := writeTestReceiptSigningKey(t, tmp)
+		witnessKey := filepath.Join(tmp, "witness.seed")
+		witnessPublic, err := pqsig.GenerateKeyFile(witnessKey, evidencewitness.KeyPurpose)
+		if err != nil {
+			t.Fatal(err)
+		}
+		witnessPins, err := pqsig.ParseKeys([]string{witnessPublic})
+		if err != nil {
+			t.Fatal(err)
+		}
 		proxyAddr := testport.Addr(t)
 		metricsAddr := testport.Addr(t)
 		rpAddr := testport.Addr(t)
@@ -175,6 +186,7 @@ func TestServerEgressEvidenceLifecycle(t *testing.T) {
 			"  enabled: true",
 			"  dir: " + recDir,
 			"  signing_key_path: " + keyPath,
+			"  witness_key_path: " + witnessKey,
 			"  sign_checkpoints: true",
 			"  evidence_health:",
 			"    enabled: true",
@@ -285,6 +297,15 @@ func TestServerEgressEvidenceLifecycle(t *testing.T) {
 		doc := readReportFile(t, recDir)
 		if doc.Scope != "reverse_proxy" || doc.Generation != 2 || doc.Report.Status != "findings" || doc.Report.Observed.Decisions != 1 || !doc.Report.Observed.PairedAll {
 			t.Fatalf("shutdown report = %+v, want gen 2 findings with 1 paired decision", doc)
+		}
+		packet := filepath.Join(loc.Dir, evidencewitness.Filename(evidencewitness.Legacy, doc.RunSession))
+		// #nosec G304 -- the witness was produced in the test's recorder directory.
+		data, err := os.ReadFile(packet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if head, err := evidencewitness.Verify(data, witnessPins); err != nil || head.Chain != doc.RunSession {
+			t.Fatalf("closed egress recorder witness: %+v, %v", head, err)
 		}
 	})
 

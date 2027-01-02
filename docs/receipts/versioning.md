@@ -241,3 +241,10 @@ forward-compat bag" above: unsigned, ignored by verification, and the only toler
 top-level surface. Unlike the pre-strict behavior, unrecognized fields outside `ext` are
 rejected fail-closed rather than accept-and-ignored, so a new *signed* field is a coordinated
 cross-verifier schema change, not a silent addition.
+
+
+Detached [receipt witness statements](../specs/receipt-v3-witness.md) have
+their own versions. Adding a witness leaves the receipt versions, record
+signatures and receipt verdicts intact. Request witness coverage separately
+when verifying v3 or standalone legacy evidence with independently pinned
+keys.

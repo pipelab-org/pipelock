@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 
 	"github.com/spf13/cobra"
 
@@ -172,6 +174,9 @@ func runCompact(cmd *cobra.Command, opts compactOptions) error {
 	if len(writer.files) > recorder.MaxEvidenceReadDirectoryEntries {
 		return fmt.Errorf("compaction produced %d shards, exceeds %d", len(writer.files), recorder.MaxEvidenceReadDirectoryEntries)
 	}
+	if err := copyCompactWitness(location, opts.sessionID, stage); err != nil {
+		return err
+	}
 	if err := compactSyncPath(stage); err != nil {
 		return fmt.Errorf("sync staged evidence directory: %w", err)
 	}
@@ -240,6 +245,27 @@ func runCompact(cmd *cobra.Command, opts compactOptions) error {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "checkpoint proof: DEGRADED; preserved %d acknowledged historical unsigned checkpoint(s), each sealed by a later signed checkpoint; see archive manifest\n", len(original.unsignedCheckpoints))
 	} else {
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "checkpoint proof: VERIFIED")
+	}
+	return nil
+}
+
+// Compaction preserves the exact ordered records, so a head authenticated in
+// the original remains the same head in the replacement and in the archive.
+func copyCompactWitness(location recorder.EvidenceLocation, session, stage string) error {
+	name := evidencewitness.Filename(evidencewitness.Legacy, session)
+	data, err := recorder.ReadEvidenceLocationFileForOfflineCompaction(location, name, evidencewitness.MaxPacketBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read receipt witness for compaction: %w", err)
+	}
+	dst := filepath.Join(stage, name)
+	if err := atomicfile.WriteNew(dst, data, 0o600); err != nil {
+		return fmt.Errorf("preserve compacted receipt witness: %w", err)
+	}
+	if err := preserveCompactFileMetadata(filepath.Join(location.Dir, name), dst); err != nil {
+		return fmt.Errorf("preserve compacted receipt witness metadata: %w", err)
 	}
 	return nil
 }

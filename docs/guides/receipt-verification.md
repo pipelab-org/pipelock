@@ -1170,6 +1170,32 @@ The TypeScript, Rust, and Python implementations also return `USE_HOST_VERIFIER`
 
 Legacy evidence readers such as `pipelock logs`, `pipelock report`, dashboard evidence views, and fleet reports refuse v3. `pipelock doctor` checks writer prerequisites and directs you to the verifier for v3 evidence. The [reader inventory](../security/receipt-readers.json) lists each reader's role. Plan which workflows need legacy evidence before switching a recorder directory.
 
+### Verify detached witnesses
+
+Supply one independently obtained Ed25519 receipt pin and at least one
+independently obtained ML-DSA-87 witness pin. Use the witness report's
+`exit_code` and `witness` fields. Exit 0 with `witness` set to `verified`
+confirms the detached signature and the receipt evidence it covers.
+
+The TypeScript and Rust verifiers and the Python SDK in this repository
+take `v3 --key HEX --witness FILE --witness-key PIN RECEIPT_FILE...`.
+Repeat `--witness-key` when you have more than one pin. For version 1,
+give the complete closed history in the original signing order. Version 2
+with format `v3` covers a verified stream position. A prefix can verify
+after the stream grows. Closed and unsealed statements require the matching
+verified stream end.
+
+The browser export `pipelockVerifyReceiptWitness(files, receiptKey, packet, witnessPins)`
+takes receipt names mapped to `Uint8Array` values in file order, the receipt
+pin in lowercase hex, the witness packet as bytes, and a list of lowercase
+hex witness pins. It returns a JSON report.
+
+Use a native verifier for legacy chains, version 3 group witnesses, or
+whole-directory witness checks. The SDK and browser witness modes return
+exit 3 for unsupported profiles and scope. See the [detached witness
+specification](../specs/receipt-v3-witness.md) for the native commands and
+the checks for each version.
+
 ### Count caller assertions
 
 For a v3 reader that lists `--caller-summary` in its help, run either command.

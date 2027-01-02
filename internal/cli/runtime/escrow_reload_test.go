@@ -89,3 +89,25 @@ func TestServerReloadEscrowKeyDoesNotHideOtherRecorderChanges(t *testing.T) {
 		t.Fatalf("directory change was hidden by the escrow warning:\n%s", stderr.String())
 	}
 }
+
+func TestServerReloadWitnessKeyDoesNotHideOtherRecorderChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		other bool
+	}{{"key only", false}, {"key and directory", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, stderr := newTestServer(t, nil)
+			updated := s.proxy.CurrentConfig().Clone()
+			updated.FlightRecorder.WitnessKeyPath = "/different/witness.key"
+			if tc.other {
+				updated.FlightRecorder.Dir = t.TempDir()
+			}
+			if err := s.Reload(updated); err != nil {
+				t.Fatal(err)
+			}
+			if !stderr.contains("witness_key_path changed; restart required") || stderr.contains("flight_recorder settings changed") != tc.other {
+				t.Fatalf("other change %t, warnings:\n%s", tc.other, stderr.String())
+			}
+		})
+	}
+}

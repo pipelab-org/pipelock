@@ -9,6 +9,7 @@ mod history;
 mod result;
 mod store;
 mod wire;
+mod witness;
 
 use std::{
     borrow::Cow,
@@ -32,6 +33,7 @@ use wire::{
     check_signature, embedded_key, parse_line, read_line, validated_key, Record, FILE_SUFFIX,
     PROFILE_PREFIX,
 };
+pub use witness::{verify_witness, WitnessReport};
 
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 const OPEN: &str = "stream_open";
@@ -287,6 +289,15 @@ struct Discovery {
     ignored: usize,
 }
 
+fn is_receipt_head_witness(name: &str) -> bool {
+    name.strip_prefix("receipt-witness-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(format, digest)| {
+            matches!(format, "legacy" | "v3" | "group") && lower_hex(digest, 64)
+        })
+}
+
 fn discover(paths: &[PathBuf], options: &Options) -> Result<Discovery> {
     let mut found = Discovery::default();
     let paths = if options.directory {
@@ -327,7 +338,7 @@ fn discover(paths: &[PathBuf], options: &Options) -> Result<Discovery> {
                     )));
                 }
                 selected.insert(path);
-            } else {
+            } else if !is_receipt_head_witness(&name) {
                 found.ignored += 1;
             }
         }
@@ -390,6 +401,14 @@ struct Verifier<'a> {
 /// effect on the result. Files with a v3 or later claim stay on the v3 path
 /// even when they are malformed.
 pub fn verify_paths(paths: &[PathBuf], options: &Options) -> Result<VerificationResult> {
+    verify_paths_with_position(paths, options, None).map(|(result, _)| result)
+}
+
+fn verify_paths_with_position(
+    paths: &[PathBuf],
+    options: &Options,
+    position: Option<&witness::WitnessHead>,
+) -> Result<(VerificationResult, bool)> {
     options.validate(paths)?;
     let found = discover(paths, options)?;
     let mut keys = BTreeMap::new();
@@ -454,7 +473,11 @@ pub fn verify_paths(paths: &[PathBuf], options: &Options) -> Result<Verification
             verifier.doc.add_code("NO_EVIDENCE", "");
         }
     }
-    Ok(verifier.doc.finish(options, verifier.used))
+    let matched = match position {
+        Some(head) => head.matches(&verifier)?,
+        None => false,
+    };
+    Ok((verifier.doc.finish(options, verifier.used), matched))
 }
 
 #[derive(Default)]
@@ -612,6 +635,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
 fn run_cli(args: &[String]) -> Result<i32> {
     let (mut options, mut paths, mut projection) = (Options::default(), Vec::new(), false);
     let (mut claims, mut flags) = (false, 0usize);
+    let (mut witness, mut witness_keys) = (None, Vec::new());
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -656,6 +680,8 @@ fn run_cli(args: &[String]) -> Result<i32> {
                 return Ok(0);
             }
             "--claims" if inline.is_none() => claims = true,
+            "--witness" => witness = Some(PathBuf::from(value()?)),
+            "--witness-key" => witness_keys.push(PathBuf::from(value()?)),
             "--allow-unpinned" if inline.is_none() => options.allow_unpinned = true,
             "--allow-prefix" if inline.is_none() => options.allow_prefix = true,
             "--accept-discontinuity" => options.accept_discontinuities.push(value()?.into()),
@@ -682,6 +708,30 @@ fn run_cli(args: &[String]) -> Result<i32> {
             }
             _ => return Err(input_error(format!("unknown v3 option {flag}"))),
         }
+    }
+    if witness.is_some() || !witness_keys.is_empty() {
+        if options.keys.len() != 1
+            || claims
+            || projection
+            || options.explicit_v3
+            || options.allow_prefix
+            || options.allow_unpinned
+            || !options.expect_heads.is_empty()
+            || !options.expect_sequences.is_empty()
+            || !options.expect_lineage.is_empty()
+            || !options.accept_discontinuities.is_empty()
+            || !options.allow_partial_histories.is_empty()
+        {
+            return Err(input_error(
+                "witness verification requires exactly one receipt pin and its own verification options",
+            ));
+        }
+        let result = verify_witness(&paths, &options.keys[0], witness.as_deref(), &witness_keys);
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| input_error(e.to_string()))?
+        );
+        return Ok(result.exit_code);
     }
     if claims {
         if flags != 1 || paths.len() != 1 {
@@ -820,5 +870,68 @@ mod core_directory_test {
                 "{extra}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod witness_sidecar_tests {
+    use super::{discover, is_receipt_head_witness, Options};
+    use std::fs;
+
+    #[test]
+    fn recognizes_receipt_head_witness_sidecars() {
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for kind in ["legacy", "v3", "group"] {
+            assert!(is_receipt_head_witness(&format!(
+                "receipt-witness-{kind}-{hex64}.json"
+            )));
+        }
+        assert!(!is_receipt_head_witness(
+            "receipt-witness-other-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json"
+        ));
+        assert!(!is_receipt_head_witness("receipt-witness-v3-short.json"));
+        assert!(!is_receipt_head_witness(
+            "receipt-witness-v3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.txt"
+        ));
+        assert!(!is_receipt_head_witness("notes.json"));
+    }
+
+    #[test]
+    fn directory_discover_does_not_count_witness_sidecars_as_ignored() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("random dir suffix");
+        let dir = std::env::temp_dir().join(format!("pipelock-rs-sidecar-{}", hex::encode(rnd)));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for kind in ["legacy", "v3", "group"] {
+            fs::write(
+                dir.join(format!("receipt-witness-{kind}-{hex64}.json")),
+                b"{}",
+            )
+            .expect("write sidecar");
+        }
+        let opts = Options {
+            directory: true,
+            ..Options::default()
+        };
+        let found =
+            discover(std::slice::from_ref(&dir), &opts).expect("discover with sidecars only");
+        assert_eq!(
+            found.ignored, 0,
+            "valid witness sidecars must not count as ignored"
+        );
+
+        fs::write(
+            dir.join(format!("receipt-witness-other-{hex64}.json")),
+            b"{}",
+        )
+        .expect("write near-miss");
+        let found_after =
+            discover(std::slice::from_ref(&dir), &opts).expect("discover with near-miss");
+        assert_eq!(
+            found_after.ignored, 1,
+            "near-miss filename must still count as ignored"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -613,6 +613,10 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			RawEscrow:          cfg.FlightRecorder.RawEscrow,
 			EscrowPublicKey:    cfg.FlightRecorder.EscrowPublicKey,
 			Metrics:            m,
+			OnWitnessError: func(err error) {
+				m.RecordEvidenceWitnessFailure(config.ReceiptFormatLegacy)
+				logReceiptWitnessError(s.logger, err)
+			},
 		}
 
 		if cfg.FlightRecorder.SigningKeyPath != "" {
@@ -679,6 +683,10 @@ func NewServer(opts ServerOpts) (*Server, error) {
 					surfaces:           serverReceiptSurfaces(cfg, hasMCPListen, opts.ReverseProxy),
 					onFatalError:       s.receiptGroupFailureHandler(logger),
 					onDelayedSyncError: func(err error) { logDelayedReceiptSync(logger, err) },
+					onWitnessError: func(err error) {
+						m.RecordEvidenceWitnessFailure(config.ReceiptFormatV3)
+						logReceiptWitnessError(logger, err)
+					},
 				})
 			if openErr != nil {
 				s.cleanup()

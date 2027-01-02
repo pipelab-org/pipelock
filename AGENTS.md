@@ -47,6 +47,7 @@ The code-checked capability manifest is docs/security/capability-manifest.json. 
 | A2A protocol scanning | Free | a2a_scanning | Applies to A2A traffic carried on Pipelock's supported forward-proxy and MCP HTTP paths. |
 | Browser shield | Free | browser_shield | Applies only to supported browser response traffic that flows through Pipelock. JavaScript responses are scanned but not rewritten. |
 | Offline receipt verification | Free | pipelock verify-receipt |  |
+| Detached receipt witness | Free | pipelock evidence witness verify | Automatic signing supports v3 streams, standalone legacy chains, and signed legacy group closes and recovery transitions. Verification requires independently pinned receipt and witness keys and provides no trusted time or proof that every event was recorded. |
 | Verdict explanations | Free | pipelock explain |  |
 | Deployment diagnostics | Free | pipelock doctor |  |
 
