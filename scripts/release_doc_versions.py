@@ -22,6 +22,11 @@ import sys
 import tomllib
 from pathlib import Path
 
+try:
+    import yaml
+except ImportError:
+    sys.exit("PyYAML is required; install .github/requirements-scripts-test.txt with pip --require-hashes")
+
 
 RELEASE_TAG_RE = re.compile(
     r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -58,7 +63,7 @@ SURFACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "GitHub Action tag",
-        re.compile(r"uses:\s*(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s]+)?@(?P<version>v?[0-9][^\s`\"']*)"),
+        re.compile(r"uses:\s*['\"]?(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s'\"]+)?@(?P<version>v?[0-9][^\s`\"']*)"),
     ),
     (
         "release archive URL",
@@ -75,11 +80,61 @@ SURFACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "GitHub Action version comment",
         re.compile(
-            r"uses:\s*(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s]+)?@"
-            r"[0-9a-fA-F]{40}\s+#\s*(?P<version>v?[^\s]+)"
+            r"uses:\s*['\"]?(?:luckyPipewrench|pipelab-org)/pipelock(?:/[^@\s'\"]+)?@"
+            r"[0-9a-fA-F]{40}['\"]?\s+#\s*(?P<version>v?[^\s]+)"
         ),
     ),
 )
+
+
+def _walk_yaml_pipelock_versions(node: yaml.Node | None, line_offset: int) -> list[tuple[int, str]]:
+    if node is None:
+        return []
+    found: list[tuple[int, str]] = []
+    if isinstance(node, yaml.MappingNode):
+        for key_node, val_node in node.value:
+            if isinstance(key_node, yaml.ScalarNode) and key_node.value == "pipelock-version":
+                if isinstance(val_node, yaml.ScalarNode):
+                    found.append((line_offset + val_node.start_mark.line + 1, val_node.value.strip()))
+                else:
+                    found.extend(_walk_yaml_pipelock_versions(val_node, line_offset))
+            else:
+                found.extend(_walk_yaml_pipelock_versions(val_node, line_offset))
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            found.extend(_walk_yaml_pipelock_versions(item, line_offset))
+    return found
+
+
+def _extract_pipelock_version_refs(text: str, suffix: str) -> tuple[list[tuple[int, str]], str | None]:
+    if "pipelock-version" not in text:
+        return [], None
+    found: list[tuple[int, str]] = []
+    is_yaml = suffix.lower() in {".yml", ".yaml"}
+    if is_yaml:
+        try:
+            for doc in yaml.compose_all(text, Loader=yaml.BaseLoader):
+                found.extend(_walk_yaml_pipelock_versions(doc, 0))
+        except yaml.YAMLError as error:
+            return [], f"invalid YAML: {error}"
+    for number, line in enumerate(text.splitlines(), start=1):
+        if "pipelock-version" not in line:
+            continue
+        stripped = line.lstrip()
+        if is_yaml:
+            if not stripped.startswith("#"):
+                continue
+            candidate = stripped[1:].lstrip()
+        else:
+            candidate = stripped[1:].lstrip() if stripped.startswith("#") else stripped
+        if not candidate:
+            continue
+        try:
+            for doc in yaml.compose_all(candidate, Loader=yaml.BaseLoader):
+                found.extend(_walk_yaml_pipelock_versions(doc, number - 1))
+        except yaml.YAMLError:
+            continue
+    return found, None
 
 HEALTH_VERSION = re.compile(
     r'"version"\s*:\s*"(?P<version>[^"\s]+)"'
@@ -132,7 +187,8 @@ def check_document_versions(root: Path, release_tag: str) -> list[str]:
     for path in _docs_files(root):
         relative = path.relative_to(root).as_posix()
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            text = path.read_text(encoding="utf-8")
+            lines = text.splitlines()
         except (OSError, UnicodeError) as error:
             return [f"release-doc-version: cannot read {relative}: {error}"]
 
@@ -179,6 +235,15 @@ def check_document_versions(root: Path, release_tag: str) -> list[str]:
             if folded:
                 logical_lines.append((first, folded))
 
+        pv_refs, pv_yaml_error = _extract_pipelock_version_refs(text, path.suffix)
+        if pv_yaml_error is not None:
+            issues.append(f"{relative}:1: {pv_yaml_error}")
+
+        reference_groups: list[tuple[int, list[tuple[str, str, bool | None]]]] = [
+            (pv_line, [("reusable workflow pipelock-version", pv_value, False)])
+            for pv_line, pv_value in pv_refs
+        ]
+
         for number, line in logical_lines:
             references: list[tuple[str, str, bool | None]] = []
             for command in re.finditer(r"\bgh\s+release\s+download\s+([^;|&\n]+)", line):
@@ -213,6 +278,10 @@ def check_document_versions(root: Path, release_tag: str) -> list[str]:
                 for match in HEALTH_VERSION.finditer(line):
                     references.append(("health response version", match.group("version"), None))
 
+            if references:
+                reference_groups.append((number, references))
+
+        for number, references in reference_groups:
             for surface, reference, prefixed in references:
                 reference = reference.strip("\"'`").removesuffix(".")
                 if surface == "GitHub Action tag" and re.fullmatch(r"[0-9a-fA-F]{40}", reference):

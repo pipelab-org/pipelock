@@ -4,11 +4,10 @@
 #
 #   jobs:
 #     security:
-#       uses: pipelab-org/pipelock/.github/workflows/reusable-scan.yml@v3.10.0
-#       with:
-#         pipelock-version: '3.10.0'
+#       uses: pipelab-org/pipelock/.github/workflows/reusable-scan.yml@<release-tag>
 #
-# All inputs have sensible defaults. Override what you need.
+# All inputs have sensible defaults. Override what you need, such as
+# `pipelock-version` to pin a specific release instead of `latest`.
 
 name: Pipelock Security Scan
 
@@ -19,7 +18,7 @@ on:
   workflow_call:
     inputs:
       pipelock-version:
-        description: 'Pipelock version (e.g., "3.10.0"). Defaults to latest.'
+        description: 'Pipelock release version to install (without leading v). Defaults to latest.'
         type: string
         default: 'latest'
       config-path:
@@ -78,7 +77,7 @@ jobs:
         id: pipelock
         # Keep wrapper behavior aligned with the installed release. In particular,
         # scan-diff exit code 2 means no verified result was produced.
-        uses: pipelab-org/pipelock@276cda27aa06efcb7aa9c75afa6a4824ce5df349 # v3.10.0 examples; source snapshot, not release tag
+        uses: pipelab-org/pipelock@276cda27aa06efcb7aa9c75afa6a4824ce5df349 # pinned action source snapshot; parity enforced by TestActionPinParity
         env:
           PIPELOCK_VERSION: ${{ inputs.pipelock-version }}
           PIPELOCK_CONFIG: ${{ inputs.config-path }}

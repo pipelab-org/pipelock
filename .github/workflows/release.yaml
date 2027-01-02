@@ -74,6 +74,8 @@ jobs:
           cache: false
       - name: Verify Go version
         run: test "$(go env GOVERSION)" = "go1.26.12"
+      - name: Install pinned release-tooling test dependencies
+        run: pip install --require-hashes -r .github/requirements-scripts-test.txt
       - name: Release-readiness gate
         # The gate asserts the release keyring secret is present BEFORE any build runs, so
         # it has to receive that secret. Without this mapping the check reads an empty value
