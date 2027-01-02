@@ -607,8 +607,8 @@ func (l *Loader) StartWatch(ctx context.Context, onError func(error)) (stop func
 	errCh := make(chan error, 1)
 	l.watching.Store(true)
 	go func() {
-		defer l.watching.Store(false)
 		defer close(done)
+		defer l.watching.Store(false)
 		defer signalArmed()
 		werr := l.watch(wctx, onError, signalArmed)
 		if werr != nil {
