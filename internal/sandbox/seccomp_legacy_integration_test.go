@@ -86,3 +86,107 @@ func TestIntegration_SandboxCLI_LegacyFileSyscalls(t *testing.T) {
 		t.Fatal("legacy mkdir created a directory outside the sandbox")
 	}
 }
+
+// durableSaveProbe saves data the way editors, package managers and embedded
+// databases do. The last step tries to open a file outside every granted path,
+// so the test shows the filter change left the Landlock policy alone.
+const durableSaveProbe = `
+import os, sqlite3, sys
+ws, outside = sys.argv[1], sys.argv[2]
+os.chdir(ws)
+def t(name, fn):
+    try:
+        fn()
+        print("ok", name)
+    except (OSError, sqlite3.Error) as e:
+        print("FAIL", name, e)
+f = open("a", "w")
+f.write("x")
+f.flush()
+t("fsync", lambda: os.fsync(f.fileno()))
+t("fdatasync", lambda: os.fdatasync(f.fileno()))
+t("fsync-dir", lambda: os.fsync(os.open(".", os.O_RDONLY)))
+def save():
+    db = sqlite3.connect("app.db")
+    db.execute("create table notes(body)")
+    db.execute("insert into notes values('kept')")
+    db.commit()
+    db.close()
+    if sqlite3.connect("app.db").execute("select body from notes").fetchall() != [("kept",)]:
+        raise OSError("row missing")
+t("sqlite", save)
+try:
+    open(os.path.join(outside, "secret")).read()
+    print("outside read")
+except OSError as e:
+    print("outside", e.errno)
+`
+
+func TestIntegration_SandboxCLI_DurableSaves(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	binary := buildTestBinary(t)
+	for _, launcher := range []string{"sandbox", "guard"} {
+		t.Run(launcher, func(t *testing.T) {
+			workspace := t.TempDir()
+			outside := t.TempDir()
+			if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := filepath.Join(workspace, "probe.py")
+			if err := os.WriteFile(script, []byte(durableSaveProbe), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stdout, stderr, err := runSandboxBinary(t, binary,
+				launcher, "--workspace", workspace, "--", python, script, workspace, outside)
+			if err != nil {
+				t.Fatalf("%s probe failed: %v\nstdout: %s\nstderr: %s", launcher, err, stdout, stderr)
+			}
+			for _, op := range []string{"fsync", "fdatasync", "fsync-dir", "sqlite"} {
+				if !strings.Contains(stdout, "ok "+op+"\n") {
+					t.Errorf("%s did not succeed under %s\nstdout: %s", op, launcher, stdout)
+				}
+			}
+			if !strings.Contains(stdout, "outside 13\n") {
+				t.Errorf("reading outside the workspace should fail with EACCES\nstdout: %s", stdout)
+			}
+		})
+	}
+}
+
+// Node and other OpenSSL users exit during startup when openssl.cnf exists but
+// can't be read, so Guard grants that one file and nothing beside it.
+func TestIntegration_GuardCLI_ReadsOpenSSLConfig(t *testing.T) {
+	const opensslConfig = "/etc/ssl/openssl.cnf"
+	if _, err := os.Stat(opensslConfig); err != nil {
+		t.Skipf("%s not available: %v", opensslConfig, err)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	binary := buildTestBinary(t)
+	workspace := t.TempDir()
+	probe := `
+import sys
+for path in sys.argv[1:]:
+    try:
+        open(path).read(1)
+        print("read", path)
+    except OSError as e:
+        print("refused", path, e.errno)
+`
+	stdout, stderr, err := runSandboxBinary(t, binary,
+		"guard", "--workspace", workspace, "--", python, "-c", probe, opensslConfig, "/etc/fstab")
+	if err != nil {
+		t.Fatalf("guard probe failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "read "+opensslConfig+"\n") {
+		t.Errorf("Guard should grant %s\nstdout: %s", opensslConfig, stdout)
+	}
+	if strings.Contains(stdout, "read /etc/fstab\n") {
+		t.Errorf("Guard must not grant other files under /etc\nstdout: %s", stdout)
+	}
+}

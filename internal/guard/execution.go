@@ -63,6 +63,9 @@ func PrepareExecution(cfg *config.Config, profileName, workspace, tempDir, execu
 	}
 	for _, path := range existingExecutionPaths([]string{
 		"/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/passwd", "/etc/group", "/usr/bin/env",
+		// Node and other OpenSSL users exit at startup when this file exists
+		// but can't be read.
+		"/etc/ssl/openssl.cnf",
 	}) {
 		add(path, AccessReadFile, true)
 	}
