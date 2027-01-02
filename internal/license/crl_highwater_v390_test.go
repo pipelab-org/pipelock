@@ -290,4 +290,24 @@ func TestResetCRLHighWaterPreservesV2Floor(t *testing.T) {
 			t.Fatalf("v1 advance after moved v2 reset = %v, want downgrade rejected", err)
 		}
 	})
+
+	t.Run("v1 state reset after fetching v2 CRL accepts same generation", func(t *testing.T) {
+		dir := t.TempDir()
+		crlFile := filepath.Join(dir, "license.crl.json")
+		if err := writeCRLHighWater(crlFile, 4); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(crlFile, []byte(`{"version":2}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := ResetCRLHighWater(crlFile, 5); err != nil {
+			t.Fatalf("reset after fetching v2 CRL: %v", err)
+		}
+		if got, err := advanceCRLHighWater(crlFile, 5, dualVersion); err != nil || got != 5 {
+			t.Fatalf("v2 advance at reset generation = (%d, %v), want (5, nil)", got, err)
+		}
+		if _, err := AdvanceCRLHighWater(crlFile, 6); err == nil || !strings.Contains(err.Error(), "downgrade rejected") {
+			t.Fatalf("v1 advance after v2 reset = %v, want downgrade rejected", err)
+		}
+	})
 }

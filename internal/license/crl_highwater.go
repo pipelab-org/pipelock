@@ -199,7 +199,7 @@ func advanceCRLHighWater(crlFile string, generation uint64, version int) (uint64
 		return highWater, errors.New("license CRL downgrade rejected: a v2 CRL was already accepted")
 	}
 	if found && state.Version != dualVersion && version == dualVersion && generation == highWater {
-		return highWater, errors.New("first v2 license CRL must advance the accepted generation")
+		return highWater, errors.New("first v2 license CRL must advance the accepted generation (if recovering with reset-highwater before installing the v2 CRL, seed a generation below N)")
 	}
 	if found && generation < highWater {
 		return highWater, fmt.Errorf("license CRL rollback rejected: generation %d below accepted %d", generation, highWater)
@@ -481,6 +481,19 @@ func inspectResetCRLHighWaterVersion(crlFile string) (int, error) {
 
 	if version != dualVersion && unreadableErr != nil {
 		return 0, fmt.Errorf("cannot reset license CRL high-water while %s is unreadable (%w); restore read access so an existing v2 floor is not lost", unreadablePath, unreadableErr)
+	}
+	// If the current CRL file on disk is already a v2 document, record a v2
+	// floor so following the recovery hint after fetching the latest v2 CRL
+	// does not reject that CRL at the same generation.
+	if version != dualVersion {
+		if data, err := loadLicenseArtifact(crlFile, MaxCRLFileBytes); err == nil {
+			var crl struct {
+				Version int `json:"version"`
+			}
+			if json.Unmarshal(data, &crl) == nil && crl.Version == dualVersion {
+				version = dualVersion
+			}
+		}
 	}
 	return version, nil
 }

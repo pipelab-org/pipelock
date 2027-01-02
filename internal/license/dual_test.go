@@ -529,3 +529,57 @@ func TestV1TokenRejectsEmbeddedLineBreaks(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadLicenseArtifactSurvivesAtomicReplacement(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "license.crl.json")
+	payloadA := []byte(`{"version":2,"generation":1}`)
+	payloadB := []byte(`{"version":2,"generation":2}`)
+	if err := os.WriteFile(target, payloadA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tmp := filepath.Join(dir, "license.crl.json.tmp")
+			body := payloadA
+			if i%2 == 1 {
+				body = payloadB
+			}
+			if err := os.WriteFile(tmp, body, 0o600); err != nil {
+				done <- err
+				return
+			}
+			if err := os.Rename(tmp, target); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		data, err := loadLicenseArtifact(target, MaxCRLFileBytes)
+		if err != nil {
+			close(stop)
+			<-done
+			t.Fatalf("loadLicenseArtifact failed during atomic replacement on iter %d: %v", i, err)
+		}
+		if string(data) != string(payloadA) && string(data) != string(payloadB) {
+			close(stop)
+			<-done
+			t.Fatalf("loadLicenseArtifact returned unexpected payload %q", string(data))
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatalf("writer goroutine error: %v", err)
+	}
+}

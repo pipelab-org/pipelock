@@ -276,11 +276,37 @@ func matchingEnvironmentMLDSARoots(root ed25519.PublicKey) []*pqsig.PublicKey {
 
 // The document paths are chosen by the operator. Resolve links first to
 // preserve support for mounted certificates and CRLs, then bound the actual
-// read and verify that the opened descriptor is a regular file.
+// read and verify that the opened descriptor is a regular file. Retry a few
+// times when an atomic rename or Secret/ConfigMap symlink swap races between
+// symlink resolution and secure open so live CRL refreshes do not fail closed.
 func loadLicenseArtifact(path string, limit int64) ([]byte, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, fmt.Errorf("resolve license document path: %w", err)
+	const maxAttempts = 4
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			lastErr = fmt.Errorf("resolve license document path: %w", err)
+			if attempt+1 < maxAttempts && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, lastErr
+		}
+		data, err := securefile.Read(resolved, securefile.Options{MaxBytes: limit, RejectSymlink: true})
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if attempt+1 < maxAttempts && isTransientArtifactSwapError(err) {
+			continue
+		}
+		return nil, err
 	}
-	return securefile.Read(resolved, securefile.Options{MaxBytes: limit, RejectSymlink: true})
+	return nil, lastErr
+}
+
+func isTransientArtifactSwapError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "changed during secure open")
 }

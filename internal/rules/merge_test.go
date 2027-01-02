@@ -761,10 +761,16 @@ func TestCompiledStandardNames_SyncWithBuiltIns(t *testing.T) {
 		"Covert Action Directive": true, "Instruction Boundary": true,
 	}
 
+	// Patterns kept compiled (not dropped by older pipelock-standard bundles)
+	// until the published standard bundle ships them.
+	retainedCompiledDLP := map[string]bool{
+		"Pipelock License Token": true,
+	}
+
 	// Collect non-core DLP names from Defaults.
 	var gotDLP []string
 	for _, p := range cfg.DLP.Patterns {
-		if !coreDLP[p.Name] {
+		if !coreDLP[p.Name] && !retainedCompiledDLP[p.Name] {
 			gotDLP = append(gotDLP, p.Name)
 		}
 	}
@@ -805,5 +811,40 @@ func TestCompiledStandardNames_SyncWithBuiltIns(t *testing.T) {
 		if !defaultRespSet[name] {
 			t.Errorf("compiledStandardResponseNames has %q but it is not built in (stale entry)", name)
 		}
+	}
+}
+
+func TestMergeIntoConfig_StandardBundleWithoutLicenseTokenKeepsCompiledPattern(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDefault, oldKeyring := DefaultKeyringHex, KeyringHex
+	DefaultKeyringHex, KeyringHex = hex.EncodeToString(pub), ""
+	t.Cleanup(func() { DefaultKeyringHex, KeyringHex = oldDefault, oldKeyring })
+
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+	cfg.Rules.RulesDir = t.TempDir()
+	cfg.ApplyDefaults()
+
+	bundleDir := filepath.Join(cfg.Rules.RulesDir, StandardBundleName)
+	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeSignedBundle(t, bundleDir, testBundle(StandardBundleName, []Rule{
+		testDLPRule("older-std-dlp", confidenceHigh, StatusStable),
+	}), pub, priv)
+
+	result := MergeIntoConfig(cfg, testPipelockVersion)
+	if len(result.Errors) != 0 {
+		t.Fatalf("unexpected merge errors: %v", result.Errors)
+	}
+	if result.StandardDLP != StandardSourceBundle {
+		t.Fatalf("standard DLP source = %q, want %q", result.StandardDLP, StandardSourceBundle)
+	}
+	if _, ok := dlpPatternByName(cfg.DLP.Patterns, "Pipelock License Token"); !ok {
+		t.Fatal("Pipelock License Token pattern was dropped when loading an older pipelock-standard bundle")
 	}
 }
