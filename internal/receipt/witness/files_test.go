@@ -6,11 +6,14 @@ package witness
 import (
 	"bytes"
 	"crypto/ed25519"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidencewitness"
 	"github.com/luckyPipewrench/pipelock/internal/pqsig"
+	v3 "github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 )
 
 func TestVerifyV3FilesEdgeCases(t *testing.T) {
@@ -88,5 +91,50 @@ func TestVerifyV3FilesEdgeCases(t *testing.T) {
 	}
 	if got := VerifyV3Files(t.Context(), paths, receipt, []*pqsig.PublicKey{pubKey}, closedBytes); got.ExitCode != 0 || got.Witness != "verified" {
 		t.Fatalf("closed valid pin = %+v, want verified", got)
+	}
+	// Head packet wrong pin + mismatched receipt key.
+	wrongReceipt := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	if got := VerifyV3Files(t.Context(), paths, wrongReceipt, []*pqsig.PublicKey{pubKey}, closedBytes); got.ExitCode == 0 {
+		t.Fatalf("closed wrong receipt key = %+v, want failure", got)
+	}
+	if got := VerifyV3Files(t.Context(), paths, wrongReceipt, []*pqsig.PublicKey{otherPub}, prefixBytes); got.ExitCode == 0 {
+		t.Fatalf("head wrong receipt key = %+v, want failure", got)
+	}
+}
+
+func TestOrderWitnessStreamsRejectsMalformedChains(t *testing.T) {
+	cases := []struct {
+		name    string
+		streams []v3.StreamResult
+	}{
+		{name: "empty stream id", streams: []v3.StreamResult{{Stream: ""}}},
+		{name: "duplicate stream id", streams: []v3.StreamResult{{Stream: "a"}, {Stream: "a", Previous: "x"}}},
+		{name: "two roots", streams: []v3.StreamResult{{Stream: "a"}, {Stream: "b"}}},
+		{name: "forked previous", streams: []v3.StreamResult{{Stream: "a"}, {Stream: "b", Previous: "a"}, {Stream: "c", Previous: "a"}}},
+		{name: "no root cycle", streams: []v3.StreamResult{{Stream: "a", Previous: "b"}, {Stream: "b", Previous: "a"}}},
+		{name: "disconnected stream", streams: []v3.StreamResult{{Stream: "a"}, {Stream: "b", Previous: "missing"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := orderWitnessStreams(tc.streams); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestParsePublicPinAndReadSmallErrors(t *testing.T) {
+	if _, err := ParsePublicPin(strings.Repeat("a", maxDocument+1)); err == nil {
+		t.Fatal("expected size error for oversized pin")
+	}
+	if _, err := ParsePublicPin("NOT-HEX"); err == nil {
+		t.Fatal("expected error for invalid pin hex")
+	}
+	bigPath := filepath.Join(t.TempDir(), "big.pub")
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte("a"), maxDocument+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSmall(bigPath); err == nil {
+		t.Fatal("expected size error from readSmall")
 	}
 }

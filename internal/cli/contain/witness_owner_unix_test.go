@@ -77,7 +77,8 @@ func TestMigratePipelockConfigForContain_RefusesRootOwnedRetainedWitnessKey(t *t
 	}
 	data := []byte("flight_recorder:\n  enabled: true\n  signing_key_path: " + signingKey + "\n  witness_key_path: " + kept + "\n")
 	_, _, err := migratePipelockConfigForContain(env, filepath.Join(t.TempDir(), "pipelock.yaml"), data)
-	if err == nil || !strings.Contains(err.Error(), "chown") || !strings.Contains(err.Error(), "'"+kept+"'") {
+	wantHint := fmt.Sprintf("sudo chown pipelock-proxy:pipelock-proxy '%s' && sudo chmod 0600 '%s'", kept, kept)
+	if err == nil || !strings.Contains(err.Error(), wantHint) {
 		t.Fatalf("root-owned retained witness key = %v, want chown refusal", err)
 	}
 }

@@ -252,8 +252,11 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 		return nil, err
 	}
 	w.witness = evidencewitness.Start(w.dir, opts.WitnessKeyPath, opts.OnWitnessError)
-	if w.witness != nil && predecessor != nil {
-		w.submitWitnessHead(predecessor.Stream, Position{Seq: predecessor.Seq, Record: predecessor.Record}, w.witnessPreviousSigner, predecessor.Ended)
+	if w.witness != nil {
+		if predecessor != nil {
+			w.submitWitnessHead(predecessor.Stream, Position{Seq: predecessor.Seq, Record: predecessor.Record}, w.witnessPreviousSigner, predecessor.Ended)
+		}
+		w.witnessPrefix()
 	}
 	w.gate <- struct{}{}
 	repairErr := w.replayActionRepairs(ctx, true)

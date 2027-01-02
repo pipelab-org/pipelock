@@ -914,7 +914,8 @@ mod witness_sidecar_tests {
             directory: true,
             ..Options::default()
         };
-        let found = discover(&[dir.clone()], &opts).expect("discover with sidecars only");
+        let found =
+            discover(std::slice::from_ref(&dir), &opts).expect("discover with sidecars only");
         assert_eq!(
             found.ignored, 0,
             "valid witness sidecars must not count as ignored"
@@ -925,7 +926,8 @@ mod witness_sidecar_tests {
             b"{}",
         )
         .expect("write near-miss");
-        let found_after = discover(&[dir.clone()], &opts).expect("discover with near-miss");
+        let found_after =
+            discover(std::slice::from_ref(&dir), &opts).expect("discover with near-miss");
         assert_eq!(
             found_after.ignored, 1,
             "near-miss filename must still count as ignored"

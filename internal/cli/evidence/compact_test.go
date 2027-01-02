@@ -2268,3 +2268,17 @@ func TestRunCompactPreservesAutomaticWitness(t *testing.T) {
 		}
 	}
 }
+
+func TestRunCompactFailsWhenWitnessCopyFails(t *testing.T) {
+	if !supportsCompactExchangeTest() {
+		t.Skip("atomic evidence directory exchange is unsupported")
+	}
+	opts := newCompactFixture(t)
+	witnessPath := filepath.Join(opts.receiptDir, evidencewitness.Filename(evidencewitness.Legacy, opts.sessionID))
+	if err := os.Mkdir(witnessPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCompact(compactCmd(), opts); err == nil {
+		t.Fatal("expected runCompact to fail when witness sidecar cannot be copied")
+	}
+}
