@@ -266,7 +266,7 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 	})
 	// Shutdown seals are part of required evidence, so complete them before
 	// deciding whether the child command succeeded.
-	evidence.close()
+	evidence.closeAfterDrain(launchErr)
 	if failure := evidence.requiredFailure.Load(); failure != nil {
 		return fmt.Errorf("flight_recorder.require_receipts is enabled but Guard receipt emission failed: %w", *failure)
 	}
@@ -292,7 +292,7 @@ func resolveGuardExecutable(command []string, workspace string) (string, error) 
 type guardEvidence struct {
 	proxyOptions      []proxy.Option
 	recorder          *recorder.Recorder
-	stop              func()
+	stop              func(error)
 	emitter           *receipt.Emitter
 	shards            *receipt.ReceiptShardSet
 	ctx               context.Context
@@ -309,11 +309,15 @@ type guardEvidence struct {
 }
 
 func (e *guardEvidence) close() {
+	e.closeAfterDrain(nil)
+}
+
+func (e *guardEvidence) closeAfterDrain(drainErr error) {
 	if e == nil {
 		return
 	}
 	if e.stop != nil {
-		e.stop()
+		e.stop(drainErr)
 		e.stop = nil
 	}
 	if e.recorder != nil {
@@ -383,7 +387,7 @@ func (e *guardEvidence) activateReceipts(proof guardfs.ExecutionProof) error {
 	} else {
 		stop = startStandaloneReceiptLifecycle(e.ctx, e.heartbeat, e.emitter, e.stderr, e.require, e.onRequiredFailure)
 	}
-	e.stop = func() { stop(nil) }
+	e.stop = stop
 	return nil
 }
 
@@ -392,7 +396,7 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 		return nil, fmt.Errorf("creating Guard flight recorder: %w", err)
 	}
 	evidence := &guardEvidence{
-		stop: func() {}, ctx: ctx, heartbeat: cfg.FlightRecorder.HeartbeatIntervalDuration(),
+		stop: func(error) {}, ctx: ctx, heartbeat: cfg.FlightRecorder.HeartbeatIntervalDuration(),
 		stderr: stderr, require: cfg.FlightRecorder.RequireReceipts,
 	}
 	if !cfg.FlightRecorder.Enabled || cfg.FlightRecorder.Dir == "" {

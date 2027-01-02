@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/luckyPipewrench/pipelock/internal/guard"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 )
 
 // standaloneProxyConnectionConfig controls how one accepted bridge connection
@@ -183,7 +184,11 @@ func LaunchStandalone(cfg StandaloneLaunchConfig) (returnErr error) {
 	proxyServer := startStandaloneProxyServer(unixLn, standaloneProxyConnectionConfig{
 		ProxyHandler: cfg.ProxyHandler,
 	})
-	defer proxyServer.stop()
+	defer func() {
+		if drainErr := proxyServer.stopError(); drainErr != nil {
+			returnErr = errors.Join(returnErr, drainErr)
+		}
+	}()
 
 	// Fork child in sandbox with standalone init mode.
 	cmd := exec.CommandContext(ctx, selfExe) //nolint:gosec // G204: re-exec of self
@@ -566,9 +571,10 @@ func checkSocketPathLength(path string) error {
 }
 
 type standaloneProxyServer struct {
-	ln   net.Listener
-	cfg  standaloneProxyConnectionConfig
-	once sync.Once
+	ln       net.Listener
+	cfg      standaloneProxyConnectionConfig
+	once     sync.Once
+	drainErr error // written by once, retained for every shutdown caller
 
 	mu       sync.Mutex
 	stopping bool
@@ -628,7 +634,12 @@ func (s *standaloneProxyServer) untrackConn(conn net.Conn) {
 }
 
 func (s *standaloneProxyServer) stop() {
+	_ = s.stopError()
+}
+
+func (s *standaloneProxyServer) stopError() error {
 	_ = s.stopWithin(standaloneProxyDrainTimeout)
+	return s.drainErr
 }
 
 // stopWithin performs shutdown once and reports whether that first shutdown
@@ -661,6 +672,7 @@ func (s *standaloneProxyServer) stopWithin(timeout time.Duration) bool {
 		case <-done:
 			stopped = true
 		case <-timer.C:
+			s.drainErr = httpstream.ErrShutdownIncomplete
 		}
 	})
 	return stopped

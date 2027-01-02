@@ -6,6 +6,7 @@ package runtime
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,17 +14,88 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	guardfs "github.com/luckyPipewrench/pipelock/internal/guard"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
+
+func TestLaunchGuard_IncompleteDrainDoesNotSeal(t *testing.T) {
+	for _, chains := range []int{1, 2} {
+		t.Run(strconv.Itoa(chains), func(t *testing.T) {
+			workspace := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "evidence")
+			keyPath := filepath.Join(t.TempDir(), "receipt.key")
+			_, key, err := signing.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := signing.SavePrivateKey(key, keyPath); err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Defaults()
+			cfg.FlightRecorder.Enabled = true
+			cfg.FlightRecorder.Dir = dir
+			cfg.FlightRecorder.SigningKeyPath = keyPath
+			cfg.FlightRecorder.SignCheckpoints = true
+			cfg.FlightRecorder.RequireReceipts = true
+			cfg.FlightRecorder.ReceiptChains = chains
+			err = launchGuard(GuardLaunchOptions{
+				Context: t.Context(), Config: cfg, Workspace: workspace,
+				Command: []string{"/usr/bin/true"}, Stderr: io.Discard,
+			}, func(launch sandbox.StandaloneLaunchConfig) error {
+				proof := guardfs.NewExecutionProof(
+					guardfs.EnforcementRecord{State: guardfs.EnforcementEnforced, Mechanism: "landlock", Coverage: guardfs.CoverageFull},
+					guardfs.ExecControlOptions{PolicyHash: launch.GuardPolicyHash, Workspace: workspace, TempDir: workspace, Binary: "/usr/bin/true"},
+					[]string{"/usr/bin/true"},
+				)
+				encoded, marshalErr := json.Marshal(proof)
+				if marshalErr != nil {
+					return marshalErr
+				}
+				if err := launch.GuardAppliedPreExec(workspace, encoded); err != nil {
+					return err
+				}
+				return httpstream.ErrShutdownIncomplete
+			})
+			if !errors.Is(err, httpstream.ErrShutdownIncomplete) {
+				t.Fatalf("launchGuard = %v, want incomplete shutdown", err)
+			}
+			var evidence strings.Builder
+			err = filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+				if walkErr != nil || entry.IsDir() {
+					return walkErr
+				}
+				data, readErr := os.ReadFile(path) //nolint:gosec // test-owned evidence directory
+				if readErr != nil {
+					return readErr
+				}
+				evidence.Write(data)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(evidence.String(), "session_open") {
+				t.Fatal("positive control: no session_open recorded")
+			}
+			for _, seal := range []string{"session_close", "transcript_root"} {
+				if strings.Contains(evidence.String(), seal) {
+					t.Errorf("incomplete drain produced %s", seal)
+				}
+			}
+		})
+	}
+}
 
 func TestSingleConnProxyHandlerWaitsForHijackedConnect(t *testing.T) {
 	t.Parallel()
@@ -67,11 +139,59 @@ func TestSingleConnProxyHandlerWaitsForHijackedConnect(t *testing.T) {
 	case <-done:
 		close(release)
 		t.Fatal("proxy handler returned while hijacked CONNECT handler was still active")
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
 
 	close(release)
 	<-done
+}
+
+func TestSingleConnProxyHandlerHTTPPipelineAndPanic(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		t.Run(strconv.FormatBool(panics), func(t *testing.T) {
+			server, client := net.Pipe()
+			defer func() { _ = client.Close() }()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				serveSingleProxyConn(server, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if panics {
+						panic(http.ErrAbortHandler)
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}))
+			}()
+			writeDone := make(chan struct{})
+			go func() {
+				defer close(writeDone)
+				_, _ = io.WriteString(client, "GET / HTTP/1.1\r\nHost: api.vendor.example\r\n\r\nGET / HTTP/1.1\r\nHost: api.vendor.example\r\nConnection: close\r\n\r\n")
+			}()
+			reader := bufio.NewReader(client)
+			for range 2 {
+				resp, err := http.ReadResponse(reader, nil)
+				if panics {
+					if err == nil {
+						_ = resp.Body.Close()
+						t.Fatal("panicking handler returned a response")
+					}
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusNoContent {
+					t.Fatalf("status = %d", resp.StatusCode)
+				}
+			}
+			<-writeDone
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("connection lifecycle did not finish")
+			}
+		})
+	}
 }
 
 func TestLaunchGuard_InFlightConnectDrainsBeforeSealAndLateConnectRefused(t *testing.T) {

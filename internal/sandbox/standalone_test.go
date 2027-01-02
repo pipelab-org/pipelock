@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -298,6 +299,33 @@ func TestLaunchStandalone_ProxyHandlerCalled(t *testing.T) {
 	}
 	if !strings.Contains(proxyData, "test.local") {
 		t.Errorf("proxy handler didn't receive expected request, got: %s", proxyData)
+	}
+}
+
+func TestLaunchStandalone_ReportsIncompleteProxyDrain(t *testing.T) {
+	skipIfStandaloneUnavailable(t)
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl unavailable")
+	}
+	release := make(chan struct{})
+	defer close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	err := LaunchStandalone(StandaloneLaunchConfig{
+		Ctx: ctx, Workspace: t.TempDir(),
+		Command: []string{"curl", "-s", "--max-time", "3", "--proxy", "http://127.0.0.1:8888", "http://api.vendor.example/check"},
+		ProxyHandler: func(conn net.Conn) {
+			defer func() { _ = conn.Close() }()
+			buf := make([]byte, 1024)
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			<-release
+		},
+	})
+	if !errors.Is(err, httpstream.ErrShutdownIncomplete) {
+		t.Fatalf("LaunchStandalone = %v, want incomplete proxy drain", err)
 	}
 }
 
@@ -686,6 +714,9 @@ func TestStandaloneProxyServer_StopIsBoundedForBlockedHandler(t *testing.T) {
 	if server.stopWithin(50 * time.Millisecond) {
 		t.Fatal("stop reported a clean drain while proxy handler was still blocked")
 	}
+	if err := server.stopError(); !errors.Is(err, httpstream.ErrShutdownIncomplete) {
+		t.Fatalf("repeated shutdown lost drain error: %v", err)
+	}
 }
 
 func TestStandaloneProxyServer_StopWithinReportsDrainOnlyOnFirstCall(t *testing.T) {
@@ -710,6 +741,9 @@ func TestStandaloneProxyServer_StopWithinReportsDrainOnlyOnFirstCall(t *testing.
 	}
 	if server.stopWithin(time.Second) {
 		t.Fatal("second stopWithin call reported drain status")
+	}
+	if err := server.stopError(); err != nil {
+		t.Fatalf("repeated clean shutdown: %v", err)
 	}
 }
 
