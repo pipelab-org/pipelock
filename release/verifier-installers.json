@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release_blocked": false,
+  "release_blocked": true,
   "verifiers": [
     {
       "language": "Go",
@@ -19,29 +19,29 @@
     {
       "language": "TypeScript",
       "package": "@pipelock/verifier-ts",
-      "version": "0.6.24",
+      "version": "0.6.25",
       "install_source": "npm",
-      "artifact_digest": "sha512-zqDhK13EpCyf63Ootz53UtworKNEW/9L9C0c2ldEj2AJKbWR0OaefUW66pbvfTofw+nXZ8QpzoQdfyHuJ6zS+Q==",
+      "artifact_digest": "pending publication",
       "publisher": {
         "repository": "pipelab-org/pipelock",
         "workflow": ".github/workflows/publish-verifiers.yaml",
         "environment": "verifier-release",
-        "source_ref": "verifier-v0.6.24",
-        "source_commit": "072e5efef62b65bfdce676063925315db99e9318"
+        "source_ref": "verifier-v0.6.25",
+        "source_commit": "pending publication"
       }
     },
     {
       "language": "Rust",
       "package": "pipelock-verifier-rs",
-      "version": "0.6.24",
+      "version": "0.6.25",
       "install_source": "crates.io",
-      "artifact_digest": "57cef0534ef567addccb33f69d27f24c9de6d31d45ff3a70c2ef82e20aa1fbe4",
+      "artifact_digest": "pending publication",
       "publisher": {
         "repository": "pipelab-org/pipelock",
         "workflow": ".github/workflows/publish-verifiers.yaml",
         "environment": "verifier-release",
-        "source_ref": "verifier-v0.6.24",
-        "source_commit": "072e5efef62b65bfdce676063925315db99e9318"
+        "source_ref": "verifier-v0.6.25",
+        "source_commit": "pending publication"
       }
     },
     {
