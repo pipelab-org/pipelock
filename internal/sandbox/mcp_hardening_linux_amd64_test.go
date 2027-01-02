@@ -90,7 +90,7 @@ func TestIntegration_StandaloneTargetCannotReadParentEnviron(t *testing.T) {
 		Ctx:       t.Context(),
 		Command:   []string{python, scriptPath, strconv.Itoa(os.Getpid()), resultPath},
 		Workspace: workspace,
-		ProxyHandler: func(conn net.Conn) {
+		ProxyHandler: func(_ context.Context, conn net.Conn) {
 			_ = conn.Close()
 		},
 		RequireProxyHandler: true,

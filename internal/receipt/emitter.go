@@ -1088,7 +1088,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		}
 	}
 
-	if e.rootEmitted || e.closeEmitted && opts.DecisionPhase == DecisionPhaseOutcome {
+	if e.rootEmitted {
 		e.recordFailure(FailReasonSealed)
 		return ErrChainSealed
 	}
@@ -1101,6 +1101,10 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 			return nil
 		}
 		opts.SessionControl = sessionControl
+	}
+	if e.closeEmitted {
+		e.recordFailure(FailReasonSealed)
+		return ErrChainSealed
 	}
 	sessionControl, chainPrevHash, err := e.prepareSessionControlLocked(opts.SessionControl)
 	if err != nil {
@@ -1738,9 +1742,10 @@ const transcriptRootEntryType = "transcript_root"
 // than once. Transcript roots are single-shot to prevent conflicting roots.
 var ErrRootAlreadyEmitted = fmt.Errorf("transcript root already emitted")
 
-// ErrChainSealed is returned when Emit is called after EmitTranscriptRoot.
-// Once a root is emitted, the chain is sealed and no more receipts can be added.
-var ErrChainSealed = fmt.Errorf("chain sealed: transcript root already emitted")
+// ErrChainSealed is returned when Emit is called after EmitSessionClose or
+// EmitTranscriptRoot. Once a session close or transcript root is emitted,
+// the chain is sealed and no more receipts can be added.
+var ErrChainSealed = fmt.Errorf("chain sealed: session close or transcript root already emitted")
 
 // EmitTranscriptRoot computes and records the transcript root for the current chain.
 // Single-shot: returns ErrRootAlreadyEmitted on subsequent calls. This prevents

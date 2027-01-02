@@ -138,7 +138,7 @@ func TestLaunchStandalone_CustomProxyHandler(t *testing.T) {
 	skipIfStandaloneUnavailable(t)
 	workspace := t.TempDir()
 
-	handler := func(conn net.Conn) {
+	handler := func(_ context.Context, conn net.Conn) {
 		defer func() { _ = conn.Close() }()
 		buf := make([]byte, 256)
 		_, _ = conn.Read(buf)

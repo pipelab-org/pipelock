@@ -54,8 +54,10 @@ type StandaloneLaunchConfig struct {
 	DeveloperEnvironment []string
 	// UseDeveloperEnvironment selects DeveloperEnvironment.
 	UseDeveloperEnvironment bool
-	// ProxyHandler handles each connection from the sandboxed command.
-	ProxyHandler func(net.Conn)
+	// ProxyHandler handles each connection from the sandboxed command. Its
+	// context ends when the command has exited and the launcher is shutting
+	// down; the handler must then release both ends of any tunnel.
+	ProxyHandler func(context.Context, net.Conn)
 	// RequireProxyHandler rejects a nil ProxyHandler before child start.
 	RequireProxyHandler bool
 	// GuardDeclaration enables the Linux-only final pre-exec Guard helper.

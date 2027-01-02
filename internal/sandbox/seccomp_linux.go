@@ -337,6 +337,13 @@ func allowedSyscalls() []uint32 {
 		unix.SYS_READLINK, unix.SYS_READLINKAT, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2,
 		unix.SYS_FTRUNCATE, unix.SYS_TRUNCATE, unix.SYS_FALLOCATE,
 		unix.SYS_FADVISE64, unix.SYS_FCNTL, unix.SYS_FLOCK,
+		// Flushing an already-open file grants no access the descriptor lacks.
+		// Without these, SQLite and other durable writers fail with EPERM.
+		unix.SYS_FSYNC, unix.SYS_FDATASYNC, unix.SYS_SYNC_FILE_RANGE,
+		// Closing a range of the caller's own descriptors. When it's refused,
+		// glibc falls back to /proc/self/fd, which Landlock denies, and
+		// Python can't start any subprocess.
+		unix.SYS_CLOSE_RANGE,
 		unix.SYS_IOCTL, unix.SYS_DUP, unix.SYS_DUP2, unix.SYS_DUP3,
 		unix.SYS_GETDENTS64, unix.SYS_COPY_FILE_RANGE,
 		unix.SYS_SPLICE, unix.SYS_TEE, unix.SYS_SENDFILE,

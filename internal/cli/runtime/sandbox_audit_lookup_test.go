@@ -38,7 +38,7 @@ func sandboxRefusal(t *testing.T, configYAML string) (refusalResult, string) {
 	var stderr bytes.Buffer
 	cmd := sandboxCmd(func(launch sandbox.StandaloneLaunchConfig) error {
 		server, client := net.Pipe()
-		go launch.ProxyHandler(server)
+		go launch.ProxyHandler(t.Context(), server)
 		// Built at runtime so the source holds no credential-shaped literal.
 		key := "AKIA" + strings.Repeat("A", 16)
 		if _, err := fmt.Fprintf(client, "GET http://api.vendor.example/x?token=%s HTTP/1.1\r\nHost: api.vendor.example\r\nConnection: close\r\n\r\n", key); err != nil {
